@@ -25,7 +25,7 @@ API 型成員的運作方式：工作室把專案檔案內容附在提示裡，�
 - 主機安裝 Node.js 18 以上
 
 ## 啟動
-Windows：雙擊 `啟動工作室.bat`
+Windows：雙擊 `一鍵啟動.bat`
 其他：`node server.js` → 開 http://localhost:5180
 手機/其他電腦：同網路下開 `http://主機IP:5180`
 
@@ -42,7 +42,7 @@ Windows：雙擊 `啟動工作室.bat`
 3. 複製頁面給的權杖（`eyJ...` 開頭那一長串），貼到 `.env` 的 `CLOUDFLARE_TUNNEL_TOKEN=`。
 4. 在 Tunnel 新增 Published application / Public hostname：子網域 `aigamingstudio`、網域 `yzprojecttw.com`、服務 `HTTP` → `localhost:5180`。
 5. 主機安裝 cloudflared：`winget install --id Cloudflare.cloudflared`
-6. 先開 `啟動工作室.bat`，再開 `啟動對外網址.bat`，兩個視窗都開著時就能從 https://aigamingstudio.yzprojecttw.com 使用。
+6. 先開 `一鍵啟動.bat`，再開 `啟動對外網址.bat`，兩個視窗都開著時就能從 https://aigamingstudio.yzprojecttw.com 使用。
    想開機自動連線：用系統管理員身分執行 `cloudflared.exe service install <權杖>`，之後就不用開 `啟動對外網址.bat`。
 7. 建議再加一層：Cloudflare Zero Trust → Access → Applications 幫這個網址加 Email 驗證碼登入，只允許你自己的信箱。
 
