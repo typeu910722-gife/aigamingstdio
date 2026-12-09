@@ -307,15 +307,38 @@ function runCliAgent(p, id, prompt) {
 }
 
 // ---------------- API 成員（NVIDIA 或任何 OpenAI 相容服務） ----------------
+// 網路層錯誤（fetch failed）翻成看得懂的原因
+function netErr(cfg, e) {
+  const c = e && (e.cause || e); const code = (c && (c.code || c.name)) || ''; const msg = (c && c.message) || String(e);
+  let hint = '';
+  if (/CERT|ISSUER|SELF_SIGNED|certificate/i.test(code + msg)) hint = 'HTTPS 憑證不被信任：通常是防毒軟體的「網頁防護/HTTPS 掃描」或公司網路攔截。請用最新的「一鍵啟動.bat」重開（會改用 Windows 系統憑證），或在防毒軟體把 node.exe 加入例外。';
+  else if (/ENOTFOUND|EAI_AGAIN/i.test(code)) hint = '找不到伺服器：網路沒通或 DNS 有問題，也可能 API 網址打錯。';
+  else if (/ECONNREFUSED|ETIMEDOUT|CONNECT_TIMEOUT|ENETUNREACH|EHOSTUNREACH/i.test(code + msg)) hint = '連不上伺服器：可能是防火牆、網路需要 Proxy，或 VPN 擋住。';
+  else if (/ECONNRESET|SOCKET|other side closed/i.test(code + msg)) hint = '連線被中斷：網路不穩或被防火牆切斷，稍後會自動重試。';
+  return `${cfg.name} 連線失敗（${code || 'fetch failed'}：${msg}）${hint ? '\n→ ' + hint : ''}\n網址：${cfg.baseUrl}`;
+}
+function checkBaseUrl(cfg) {
+  const u = String(cfg.baseUrl || '').trim();
+  if (/nvapi-|sk-/.test(u)) throw new Error(`${cfg.name} 的「API 網址」欄好像貼成金鑰了，網址應該是 https://integrate.api.nvidia.com/v1`);
+  if (!/^https?:\/\/[^\s/]+/.test(u)) throw new Error(`${cfg.name} 的 API 網址格式不對：「${u}」，應該像 https://integrate.api.nvidia.com/v1`);
+}
 async function chatCompletion(cfg, messages, { onDelta, signal, maxTokens } = {}) {
-  const url = cfg.baseUrl.replace(/\/+$/, '') + '/chat/completions';
+  checkBaseUrl(cfg);
+  const url = cfg.baseUrl.trim().replace(/\/+$/, '') + '/chat/completions';
   let tokens = maxTokens || state.settings.maxTokens || 8192;
   for (let attempt = 0; ; attempt++) {
-    const r = await fetch(url, {
-      method: 'POST', signal,
-      headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: 'Bearer ' + cfg.apiKey },
-      body: JSON.stringify({ model: cfg.model, messages, stream: true, temperature: 0.3, max_tokens: tokens }),
-    });
+    let r;
+    try {
+      r = await fetch(url, {
+        method: 'POST', signal,
+        headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: 'Bearer ' + String(cfg.apiKey).trim() },
+        body: JSON.stringify({ model: String(cfg.model).trim(), messages, stream: true, temperature: 0.3, max_tokens: tokens }),
+      });
+    } catch (e) {
+      if (signal && signal.aborted) throw e;
+      if (attempt < 3) { onDelta && onDelta(`\n[連線失敗，${3 * (attempt + 1)} 秒後重試]\n`); await sleep(3000 * (attempt + 1)); continue; }
+      throw new Error(netErr(cfg, e));
+    }
     if ((r.status === 429 || r.status >= 500) && attempt < 3) {
       const wait = (Number(r.headers.get('retry-after')) || 0) * 1000 || 4000 * 2 ** attempt;
       onDelta && onDelta(`\n[${r.status}，${Math.round(wait / 1000)} 秒後重試]\n`);
@@ -949,7 +972,10 @@ async function checkAgent(id, deep) {
   return state.agentHealth[id];
 }
 async function listModels(cfg) {
-  const r = await fetch(cfg.baseUrl.replace(/\/+$/, '') + '/models', { headers: { Authorization: 'Bearer ' + cfg.apiKey } });
+  checkBaseUrl(cfg);
+  let r;
+  try { r = await fetch(cfg.baseUrl.trim().replace(/\/+$/, '') + '/models', { headers: { Authorization: 'Bearer ' + String(cfg.apiKey).trim() } }); }
+  catch (e) { throw new Error(netErr(cfg, e)); }
   if (!r.ok) throw new Error(`讀取模型清單失敗 ${r.status}：${(await r.text()).slice(0, 200)}`);
   const j = await r.json();
   return (j.data || j.models || []).map(m => m.id || m.name).filter(Boolean).sort();
@@ -1231,6 +1257,7 @@ const server = http.createServer(async (req, res) => {
   } catch (e) { json(res, { error: e.message }, 500); }
 });
 server.listen(PORT, () => {
-  console.log(`\n  歪計劃 AI 工作室 已啟動 → http://localhost:${PORT}\n`);
+  console.log(`\n  歪計劃 AI 工作室 已啟動 → http://localhost:${PORT}`);
+  console.log(`  Node ${process.version}｜系統憑證：${process.execArgv.includes('--use-system-ca') ? '使用中' : '未使用'}${process.env.NODE_USE_ENV_PROXY ? '｜Proxy：跟隨系統' : ''}\n`);
   for (const id of Object.keys(state.settings.agents)) checkAgent(id, false).catch(() => {});
 });
