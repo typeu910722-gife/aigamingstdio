@@ -38,24 +38,25 @@ const DEFAULT_AGENTS = {
     desc: '可直接讀寫檔案、執行指令；擅長實作、除錯與測試' },
   nvidia: { name: 'NVIDIA', type: 'openai', baseUrl: 'https://integrate.api.nvidia.com/v1', apiKey: '', model: 'meta/llama-3.3-70b-instruct',
     color: '#76b900', enabled: true, builtin: true, keyUrl: 'https://build.nvidia.com/settings/api-keys',
-    desc: '由工作室代為讀寫檔案（不能執行指令）；適合關卡資料、文案、獨立模組、樣式與程式審查' },
+    desc: '透過工作室讀寫檔案、執行指令（完全自主模式）；適合關卡資料、文案、獨立模組、樣式與程式審查' },
 };
-const DEFAULT_SETTINGS = { mode: 'real', lead: 'claude', maxReviewRounds: 2, timeoutMin: 25, maxTokens: 8192, agents: DEFAULT_AGENTS };
+const DEFAULT_SETTINGS = { mode: 'real', lead: 'claude', maxReviewRounds: 2, timeoutMin: 25, maxTokens: 8192, roundGapHours: 5, autonomy: 'full', agents: DEFAULT_AGENTS };
 const PALETTE = ['#5b9dff', '#c678dd', '#e5c07b', '#56b6c2', '#ff7eb6', '#98c379', '#f78c6c'];
 
-let state = { settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), projects: {}, order: [], agentHealth: {}, auth: {} };
+let state = { settings: JSON.parse(JSON.stringify(DEFAULT_SETTINGS)), projects: {}, order: [], agentHealth: {}, auth: {}, quota: {} };
 try {
   const s = JSON.parse(fs.readFileSync(STATE_FILE, 'utf8'));
   const saved = (s.settings || {}).agents || {};
   const agents = {};
   for (const id of new Set([...Object.keys(DEFAULT_AGENTS), ...Object.keys(saved)])) {
     agents[id] = { ...(DEFAULT_AGENTS[id] || {}), ...saved[id] };
-    if (DEFAULT_AGENTS[id]) Object.assign(agents[id], { type: DEFAULT_AGENTS[id].type, desc: DEFAULT_AGENTS[id].desc, builtin: true });
+    if (DEFAULT_AGENTS[id]) Object.assign(agents[id], { type: DEFAULT_AGENTS[id].type, builtin: true, desc: (saved[id] && saved[id].descCustom) ? saved[id].desc : DEFAULT_AGENTS[id].desc });
     if (!agents[id].type) agents[id].type = 'openai';
   }
   state.settings = { ...DEFAULT_SETTINGS, ...s.settings, agents };
   state.agentHealth = s.agentHealth || {};
   state.auth = s.auth || {};
+  state.quota = s.quota || {};
   state.projects = s.projects || {};
   state.order = (s.order || Object.keys(state.projects)).filter(id => state.projects[id]);
   if (s.project && !state.projects[s.project.id]) { state.projects[s.project.id] = s.project; state.order.push(s.project.id); } // 舊版單一專案
@@ -68,7 +69,8 @@ for (const p of Object.values(state.projects)) {
   p.agents = p.agents || {};
   for (const t of p.tasks) if (t.status === 'doing') t.status = t.rounds ? 'rework' : 'todo'; else if (t.status === 'reviewing') t.status = 'review';
   for (const a of Object.values(p.agents)) { a.status = 'idle'; a.taskId = null; a.activity = ''; }
-  p.runningLoop = false; p.paused = false;
+  p.runningLoop = false; p.paused = false; p.round = p.round || 1;
+  for (const t of p.tasks) t.round = t.round || 1;
   if (['proposing', 'negotiating', 'executing'].includes(p.phase)) { p.phase = 'stopped'; p.stopped = true; }
 }
 
@@ -97,7 +99,7 @@ function redactedSettings() {
 }
 function progress(p) {
   if (p.phase === 'done') return 100;
-  if (p.tasks.length && ['executing', 'stopped', 'error'].includes(p.phase)) {
+  if (p.tasks.length && ['executing', 'waiting', 'stopped', 'error'].includes(p.phase)) {
     const w = { todo: 0, doing: .4, rework: .4, review: .7, reviewing: .8, done: 1, failed: 1 };
     return Math.round(15 + 85 * p.tasks.reduce((a, t) => a + (w[t.status] || 0), 0) / p.tasks.length);
   }
@@ -105,9 +107,9 @@ function progress(p) {
 }
 function meta() {
   return {
-    settings: redactedSettings(), agentHealth: state.agentHealth, ready: readyAgents(),
+    settings: redactedSettings(), agentHealth: state.agentHealth, ready: readyAgents(), quota: state.quota,
     projects: state.order.map(id => state.projects[id]).filter(Boolean).map(p => ({
-      id: p.id, title: p.title, phase: p.phase, pct: progress(p), createdAt: p.createdAt, paused: !!p.paused,
+      id: p.id, title: p.title, phase: p.phase, pct: progress(p), createdAt: p.createdAt, paused: !!p.paused, round: p.round, rounds: maxRound(p), waitUntil: p.waitUntil,
       members: p.members, busy: Object.values(p.agents).some(a => a.status && a.status !== 'idle'),
     })),
   };
@@ -138,6 +140,30 @@ function agentReady(id) {
   return h.installed !== false && h.loggedIn !== false; // 確定沒裝或沒登入的就不加入
 }
 const readyAgents = () => Object.keys(state.settings.agents).filter(agentReady);
+const maxRound = p => p.tasks.reduce((m, t) => Math.max(m, t.round || 1), 1);
+const onQuota = id => !!(state.quota[id] && state.quota[id].until > now());
+const hm = t => new Date(t).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit', hour12: false });
+
+// 額度用完：辨識 CLI / API 的訊息，並推估恢復時間
+class QuotaError extends Error { constructor(msg, until) { super(msg); this.quota = true; this.until = until; } }
+const QUOTA_RE = /usage limit|limit reached|hit your (usage )?limit|rate[ _-]?limit|quota|insufficient[_ ]credits?|out of credits|too many requests|額度|用量上限/i;
+function parseReset(text) {
+  const t = String(text || '');
+  let m = t.match(/\|(\d{10})\b/); if (m) return +m[1] * 1000;
+  m = t.match(/try again in\s+(?:(\d+)\s*(?:h|hours?))?\s*(?:(\d+)\s*(?:m|min|mins|minutes?))?/i);
+  if (m && (m[1] || m[2])) return now() + ((+m[1] || 0) * 60 + (+m[2] || 0)) * 60000 + 60000;
+  m = t.match(/resets?\s+(?:at\s+)?(\d{1,2})(?::(\d{2}))?\s*(am|pm)?/i);
+  if (m) {
+    let h = +m[1] % 12; if (!m[3] && +m[1] >= 12) h = +m[1]; if (m[3] && m[3].toLowerCase() === 'pm') h += 12;
+    const d = new Date(); d.setHours(h, +m[2] || 0, 0, 0); if (d.getTime() <= now()) d.setDate(d.getDate() + 1);
+    return d.getTime() + 60000;
+  }
+  return now() + (state.settings.roundGapHours || 5) * 3600000;
+}
+function quotaFrom(text, force) {
+  if (!force && !QUOTA_RE.test(String(text || ''))) return null;
+  return new QuotaError(String(text || '額度用完').trim().slice(-300), parseReset(text));
+}
 const members = p => p.members.filter(id => agentCfg(id));
 const isAlive = p => !!p && state.projects[p.id] === p && !p.stopped;
 
@@ -152,7 +178,9 @@ function setAgent(p, id, patch) {
 }
 // 審查人：除了負責人之外，目前審查量最少的成員
 function pickReviewer(p, owner, tasks = p.tasks) {
-  const ids = members(p).filter(i => i !== owner);
+  let ids = members(p).filter(i => i !== owner);
+  if (ids.length && ids.every(onQuota) && !onQuota(owner)) return owner; // 其他人都沒額度：先自審，不讓進度卡住
+  if (ids.some(i => !onQuota(i))) ids = ids.filter(i => !onQuota(i));
   if (!ids.length) return owner;
   const load = id => tasks.filter(t => t.reviewer === id).length;
   return ids.reduce((best, i) => (load(i) < load(best) ? i : best), ids[0]);
@@ -174,7 +202,7 @@ function extractJSON(text) {
   }
   return null;
 }
-const stripOps = t => String(t || '').replace(/<<<(FILE|EDIT)[\s\S]*?>>>END/g, '').replace(/<<<READ[^>\n]*>>>/g, '');
+const stripOps = t => String(t || '').replace(/<<<(FILE|EDIT)[\s\S]*?>>>END/g, '').replace(/<<<(READ|RUN)[^\n]*>>>/g, '');
 const stripJSON = t => stripOps(t).replace(/```(?:json)?[\s\S]*?```/gi, '').trim();
 const stripThink = t => String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, '').replace(/^[\s\S]*?<\/think>/i, '').trim();
 
@@ -222,12 +250,14 @@ function runCliAgent(p, id, prompt) {
   const key = p.id + ':' + id;
   return new Promise((resolve, reject) => {
     let args, outFile = null;
+    const full = state.settings.autonomy !== 'safe';
     if (cfg.type === 'codex-cli') {
       outFile = path.join(os.tmpdir(), `codex-last-${uid()}.txt`);
-      args = ['exec', '-s', 'workspace-write', '--skip-git-repo-check', '-o', outFile, '-'];
+      // 完全自主：不設沙盒、不詢問（可連網、裝套件、跑任何指令）；安全模式：只能寫專案資料夾
+      args = ['exec', ...(full ? ['--dangerously-bypass-approvals-and-sandbox'] : ['-s', 'workspace-write']), '--skip-git-repo-check', '-o', outFile, '-'];
     } else {
       // stream-json：每一步（思考、讀檔、改檔、跑指令）都即時吐出來，畫面才看得到進度
-      args = ['-p', '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose'];
+      args = ['-p', '--permission-mode', full ? 'bypassPermissions' : 'acceptEdits', '--output-format', 'stream-json', '--verbose'];
     }
     const child = spawn(cfg.cmd, args, { cwd: p.dir, shell: IS_WIN, env: process.env, windowsHide: true });
     running.set(key, child);
@@ -235,7 +265,7 @@ function runCliAgent(p, id, prompt) {
     const push = t => { live = (live + t).slice(-LIVE_MAX); sendLive(p.id, id, live); };
     const onData = d => push(d.toString());
     const isClaude = cfg.type === 'claude-cli';
-    let lineBuf = '', claudeText = '', claudeResult = null;
+    let lineBuf = '', claudeText = '', claudeResult = null, claudeError = false;
     const onClaude = d => {
       lineBuf += d.toString();
       let i;
@@ -250,6 +280,7 @@ function runCliAgent(p, id, prompt) {
           }
         } else if (ev.type === 'result') {
           claudeResult = typeof ev.result === 'string' ? ev.result : null;
+          claudeError = !!ev.is_error;
           if (ev.is_error) push('⚠️ ' + (ev.result || ev.subtype || '錯誤') + '\n');
         }
       }
@@ -264,6 +295,9 @@ function runCliAgent(p, id, prompt) {
       if (outFile) { try { result = fs.readFileSync(outFile, 'utf8') || out; fs.unlinkSync(outFile); } catch {} }
       if (child.killedByUser) return reject(new Error('已停止'));
       if (child.timedOut) return reject(new Error(`${cfg.name} 超過 ${state.settings.timeoutMin} 分鐘逾時`));
+      // 額度用完：失敗結束、Claude 回報錯誤，或整段輸出很短且是額度訊息
+      const tail = (result + '\n' + err + '\n' + out).slice(-2000);
+      if ((code !== 0 || claudeError || result.trim().length < 400) && QUOTA_RE.test(code !== 0 || claudeError ? tail : result)) return reject(quotaFrom(tail, true));
       if (code !== 0 && !result.trim()) return reject(new Error(`${cfg.name} 結束碼 ${code}：${(err || out).slice(-600)}`));
       resolve(result);
     });
@@ -282,7 +316,7 @@ async function chatCompletion(cfg, messages, { onDelta, signal, maxTokens } = {}
       headers: { 'Content-Type': 'application/json', Accept: 'text/event-stream', Authorization: 'Bearer ' + cfg.apiKey },
       body: JSON.stringify({ model: cfg.model, messages, stream: true, temperature: 0.3, max_tokens: tokens }),
     });
-    if ((r.status === 429 || r.status >= 500) && attempt < 4) {
+    if ((r.status === 429 || r.status >= 500) && attempt < 3) {
       const wait = (Number(r.headers.get('retry-after')) || 0) * 1000 || 4000 * 2 ** attempt;
       onDelta && onDelta(`\n[${r.status}，${Math.round(wait / 1000)} 秒後重試]\n`);
       await sleep(wait); continue;
@@ -290,6 +324,7 @@ async function chatCompletion(cfg, messages, { onDelta, signal, maxTokens } = {}
     if (!r.ok) {
       const body = await r.text().catch(() => '');
       if (r.status === 400 && /token/i.test(body) && tokens > 2048 && attempt < 4) { tokens = Math.floor(tokens / 2); continue; }
+      if (r.status === 429 || r.status === 402 || QUOTA_RE.test(body)) throw quotaFrom(`${cfg.name} ${r.status}：${body.slice(0, 300)}`, true);
       throw new Error(`${cfg.name} API 錯誤 ${r.status}：${body.slice(0, 400)}`);
     }
     const ct = r.headers.get('content-type') || '';
@@ -337,7 +372,7 @@ function snapshot(dir) {
   }
   return `## 專案目前檔案（完整內容）\n${parts.join('\n\n')}${skipped.length ? `\n\n## 未附內容的檔案\n- ${skipped.join('\n- ')}` : ''}`;
 }
-function apiSystem(canWrite, canRead) {
+function apiSystem(canWrite, canRead, canRun) {
   return `你是多 AI 協作工作室的成員。你不能直接操作電腦，由工作室程式代你讀寫專案檔案，所以必須嚴格使用以下格式。
 ${canRead ? `
 【讀取檔案】單獨一行寫：<<<READ 路徑>>>
@@ -359,10 +394,14 @@ ${canWrite ? `
 一個 EDIT 區塊可以放多組 SEARCH/REPLACE。SEARCH 要短而且唯一。
 
 路徑一律相對於專案根目錄（例如 index.html、js/game.js）。工作室會回報寫入結果；若有失敗，請修正後重新送出該區塊。` : '\n這個階段【不能】修改任何檔案。'}
+${canRun ? `
+【執行指令】（在專案資料夾執行，例如跑測試、裝套件、檢查語法）單獨一行寫：<<<RUN 指令>>>
+工作室會在下一則訊息回覆輸出結果。你有完整權限，可以自行決定要跑什麼，不需要詢問。` : ''}
 回覆使用繁體中文。`;
 }
 function parseOps(text) {
   const reads = [...text.matchAll(/<<<READ\s+([^>\n]+?)\s*>>>/g)].map(m => m[1].trim());
+  const runs = [...text.matchAll(/<<<RUN\s+([^\n]+?)\s*>>>/g)].map(m => m[1].trim());
   const writes = [];
   for (const m of text.matchAll(/<<<FILE\s+([^\n]+)\n([\s\S]*?)\n?>>>END/g)) {
     let content = m[2];
@@ -374,7 +413,7 @@ function parseOps(text) {
     const pairs = [...m[2].matchAll(/<<<<<<< SEARCH\r?\n([\s\S]*?)\r?\n=======\r?\n([\s\S]*?)\r?\n?>>>>>>> REPLACE/g)].map(x => ({ search: x[1], replace: x[2] }));
     writes.push({ type: 'edit', path: m[1].trim(), pairs });
   }
-  return { reads, writes };
+  return { reads, writes, runs };
 }
 function workspacePath(dir, rel) {
   rel = String(rel || '').replace(/\\/g, '/').replace(/^\.\/+/, '').replace(/^`|`$/g, '');
@@ -424,6 +463,18 @@ function readForModel(dir, rel) {
   } catch (e) { return `【${rel}】無法讀取：${e.message}`; }
 }
 
+function runCmd(cmd, cwd, signal) {
+  return new Promise(resolve => {
+    let out = '';
+    const c = spawn(cmd, { cwd, shell: true, windowsHide: true, env: process.env });
+    const kill = () => killTree(c);
+    const tm = setTimeout(kill, 180000);
+    if (signal) signal.addEventListener('abort', kill, { once: true });
+    c.stdout.on('data', d => { out = (out + d).slice(-8000); }); c.stderr.on('data', d => { out = (out + d).slice(-8000); });
+    c.on('error', e => { clearTimeout(tm); resolve({ code: -1, out: e.message }); });
+    c.on('close', code => { clearTimeout(tm); resolve({ code, out: out.trim() || '(沒有輸出)' }); });
+  });
+}
 async function runApiAgent(p, id, prompt, kind) {
   const cfg = agentCfg(id);
   const key = p.id + ':' + id;
@@ -440,21 +491,23 @@ async function runApiAgent(p, id, prompt, kind) {
     .replace(/<<<FILE\s+([^\n]+)\n([\s\S]*)$/, (m, fp, c) => `📝 正在寫 ${fp.trim()}…（已 ${lines(c)} 行）`)
     .replace(/<<<EDIT\s+([^\n]+)\n([\s\S]*)$/, (m, fp) => `✏️ 正在改 ${fp.trim()}…`)
     .replace(/<<<READ\s+([^>\n]+?)\s*>>>/g, (m, fp) => `📖 讀取 ${fp}`)
+    .replace(/<<<RUN\s+([^\n]+?)\s*>>>/g, '')
     .replace(/```json[\s\S]*?```/g, '').replace(/<\/?think>/g, '');
   const show = () => sendLive(p.id, id, (shown + pretty(cur)).slice(-LIVE_MAX));
   const onDelta = s => { cur += s; show(); };
   const endStep = extra => { shown += pretty(cur) + (extra ? '\n' + extra : '') + '\n'; cur = ''; show(); };
   const canWrite = kind === 'execute';
   const canRead = kind === 'execute' || kind === 'review';
+  const canRun = canRead && state.settings.autonomy !== 'safe';
   try {
     const messages = [
-      { role: 'system', content: apiSystem(canWrite, canRead) },
+      { role: 'system', content: apiSystem(canWrite, canRead, canRun) },
       { role: 'user', content: prompt + (canRead ? '\n\n' + snapshot(p.dir) : '') },
     ];
     let final = '';
     const written = [];
     let unresolved = [];
-    for (let step = 0; step < 6; step++) {
+    for (let step = 0; step < 10; step++) {
       const out = stripThink(await chatCompletion(cfg, messages, { onDelta, signal: ctrl.signal }));
       messages.push({ role: 'assistant', content: out });
       final = out;
@@ -465,12 +518,14 @@ async function runApiAgent(p, id, prompt, kind) {
         catch (e) { feedback.push(`✗ ${op.path} 寫入失敗：${e.message}`); }
       }
       if (canRead) for (const r of ops.reads.slice(0, 6)) feedback.push(readForModel(p.dir, r));
+      if (canRun) for (const c of ops.runs.slice(0, 4)) { onDelta(`\n⚡ 執行 ${c}\n`); const o = await runCmd(c, p.dir, ctrl.signal); feedback.push(`【執行 ${c}】結束碼 ${o.code}\n${o.out}`); }
       endStep(feedback.filter(f => f.startsWith('✓') || f.startsWith('✗')).join('\n'));
       const failed = feedback.some(f => f.startsWith('✗'));
       unresolved = feedback.filter(f => f.startsWith('✗'));
       const needJSON = !extractJSON(stripOps(out));
-      if (!ops.reads.length && !failed && !needJSON) break;
-      if (!ops.reads.length && !failed && needJSON && step > 0) break;
+      const more = ops.reads.length || (canRun && ops.runs.length);
+      if (!more && !failed && !needJSON) break;
+      if (!more && !failed && needJSON && step > 0) break;
       messages.push({ role: 'user', content: (feedback.length ? feedback.join('\n\n') + '\n\n' : '') + (failed ? '請修正失敗的區塊後重新送出。' : '') + '請繼續；全部完成後，最後一定要輸出指定格式的 JSON 區塊。' });
     }
     if (canWrite) {
@@ -494,7 +549,7 @@ function simAgent(p, id, kind) {
   const demo = { propose: ['💭 讀指令、拆解需求…', '💭 想想自己適合做哪些部分', '📋 整理提案'], merge: ['💭 比較三份提案', '📋 排依賴順序、指定審查人'], confirm: ['🔍 檢查分工是否合理'],
     execute: ['📖 讀取 index.html', '💭 規劃要改的地方', '✏️ 修改 index.html', '⚡ 執行 檢查語法'], review: ['📖 讀取 index.html', '🔍 對照完成標準', '🔍 找 bug'] }[kind] || [];
   demo.forEach((line, i) => setTimeout(() => { if (!p.stopped) sendLive(p.id, id, demo.slice(0, i + 1).join('\n')); }, (wait / (demo.length + 1)) * (i + 1)));
-  return new Promise(res => setTimeout(() => {
+  return new Promise((res, rej) => setTimeout(() => {
     if (p.stopped) return res('');
     const ids = members(p);
     const SETS = [
@@ -506,11 +561,12 @@ function simAgent(p, id, kind) {
       const mine = SETS[ids.indexOf(id) % SETS.length];
       res(`我看完需求了。\n\`\`\`json\n${JSON.stringify({ analysis: '這是一個可在瀏覽器執行的小遊戲，建議用單一 index.html + JS。', tasks: mine.map(([title, desc]) => ({ title, desc, suggestedOwner: id })) })}\n\`\`\``);
     } else if (kind === 'merge') {
-      const list = [['遊戲設計文件', '規則、操作、勝負條件', []], ['核心遊戲迴圈', '主角移動、碰撞、計分', [0]], ['畫面與 UI', 'HUD、開始/結束畫面', [0]], ['關卡資料', '敵人生成節奏', [1]], ['音效與回饋', '簡單音效', [2]], ['整合測試與修正', '整體跑過並修 bug', [3, 4]]];
-      res('```json\n' + JSON.stringify({ rationale: `依專長分給 ${ids.map(agentName).join('、')}，互相交叉審查。`, tasks: list.map(([title, desc, deps], i) => ({ key: 'T' + (i + 1), title, desc, owner: ids[i % ids.length], deps: deps.map(d => 'T' + (d + 1)) })) }) + '\n```');
+      const list = [['遊戲設計文件', '規則、操作、勝負條件', [], 1], ['核心遊戲迴圈', '主角移動、碰撞、計分', [0], 1], ['畫面與 UI', 'HUD、開始/結束畫面', [0], 1], ['關卡資料', '敵人生成節奏', [1], 2], ['音效與回饋', '簡單音效', [2], 2], ['整合測試與修正', '整體跑過並修 bug', [3, 4], 2]];
+      res('```json\n' + JSON.stringify({ rationale: `依專長分給 ${ids.map(agentName).join('、')}，分兩輪，互相交叉審查。`, tasks: list.map(([title, desc, deps, round], i) => ({ key: 'T' + (i + 1), title, desc, owner: ids[i % ids.length], why: `${agentName(ids[i % ids.length])} 擅長這類工作`, round, deps: deps.map(d => 'T' + (d + 1)) })) }) + '\n```');
     } else if (kind === 'confirm') {
       res('分工合理，我同意。\n```json\n{"agree":true,"comments":"同意。"}\n```');
     } else if (kind === 'execute') {
+      if (process.env.SIM_QUOTA === id && !p['simQuota_' + id]) { p['simQuota_' + id] = 1; return rej(new QuotaError("You've hit your usage limit. Try again in 0 hours 1 minutes.", now() + (+process.env.SIM_QUOTA_SEC || 30) * 1000)); }
       const f = path.join(p.dir, 'index.html');
       if (!fs.existsSync(f)) fs.writeFileSync(f, SIM_GAME);
       res('完成。\n```json\n{"summary":"已完成此任務並更新 index.html","files":["index.html"]}\n```');
@@ -533,18 +589,25 @@ function bossNotes(p) {
   return notes.length ? `\n## 老闆（使用者）指示\n${notes.map(n => '- ' + n.text).join('\n')}\n` : '';
 }
 function planText(p) {
-  return p.tasks.map(t => `- [${t.key}] ${t.title}｜負責:${t.owner}｜審查:${t.reviewer}｜狀態:${t.status}${t.deps.length ? '｜依賴:' + t.deps.join(',') : ''}\n  ${t.desc}`).join('\n');
+  return p.tasks.map(t => `- [${t.key}] 第${t.round || 1}輪｜${t.title}｜負責:${t.owner}｜審查:${t.reviewer}｜狀態:${t.status}${t.deps.length ? '｜依賴:' + t.deps.join(',') : ''}\n  ${t.desc}`).join('\n');
+}
+function autonomyText(p) {
+  const full = state.settings.autonomy !== 'safe';
+  return (full ? `- 你擁有這個資料夾的**完整權限**：可以自由讀寫檔案、安裝套件、執行指令、跑測試。老闆不在線上，**不要停下來詢問或等待確認**，自己判斷、自己完成；遇到問題自己想辦法解決。\n` : '') +
+    (p.customDir ? `- 專案資料夾是老闆指定的既有資料夾：${p.dir}\n  先了解現有結構與慣例再動手；不要刪除與任務無關的檔案；產出形式依照既有專案（不一定是 index.html）。\n` : '');
 }
 function header(p, id) {
-  return `你是「${agentName(id)}」(id: ${id})，是 AI 協作工作室的成員。三位以上的 AI 一起討論、分工、互相審查監督。團隊成員與能力：\n${teamText(p)}\n\n## 老闆交辦的指令\n標題：${p.title}\n${p.brief}\n${bossNotes(p)}\n## 共同規則\n- 所有人共用同一個專案資料夾作為專案根目錄。\n- 依指令決定產出形式：網頁、遊戲或工具就做成可直接用瀏覽器開啟的 index.html（純 HTML/CSS/JS，不需建置）；文件、企劃、程式等就寫成對應的檔案（例如 .md）。\n- 討論時要互相挑戰、補充彼此的盲點，不要只附和。\n- 回覆一律使用繁體中文。\n`;
+  return `你是「${agentName(id)}」(id: ${id})，是 AI 協作工作室的成員。三位以上的 AI 一起討論、分工、互相審查監督。團隊成員與能力：\n${teamText(p)}\n\n## 老闆交辦的指令\n標題：${p.title}\n${p.brief}\n${bossNotes(p)}\n## 共同規則\n- 所有人共用同一個專案資料夾作為專案根目錄。\n${autonomyText(p)}- 依指令決定產出形式：網頁、遊戲或工具就做成可直接用瀏覽器開啟的 index.html（純 HTML/CSS/JS，不需建置）；文件、企劃、程式等就寫成對應的檔案（例如 .md）。\n- 討論時要互相挑戰、補充彼此的盲點，不要只附和。\n- 回覆一律使用繁體中文。\n`;
 }
 const idList = p => members(p).join('|');
+const gapText = () => state.settings.roundGapHours > 0 ? `每一輪做完會休息約 ${state.settings.roundGapHours} 小時（等額度恢復）再開始下一輪` : '一輪做完立刻開始下一輪';
+const ROUND_RULE = () => `\n## 工作以「輪」為單位\n- ${gapText()}。\n- 每位成員每一輪的工作量，要能在一次額度內做完（大約 1~3 個任務）。\n- 有依賴的任務排在後面的輪次；第 1 輪先做地基。\n`;
 const P = {
-  propose: (p, id) => `${header(p, id)}\n## 現在階段：提案\n請分析需求，提出你建議的開發任務拆分（5~10 個任務，每個任務能在一次工作內完成），並說明你自己適合負責哪些。這階段不要寫任何檔案。\n最後務必輸出一個 JSON 區塊：\n\`\`\`json\n{"analysis":"一段需求分析","tasks":[{"title":"任務名","desc":"具體要做什麼、完成標準","suggestedOwner":"${idList(p)}"}]}\n\`\`\``,
-  merge: (p, id, proposals) => `${header(p, id)}\n## 現在階段：律定分工（你是主持人）\n以下是各成員的提案：\n${proposals}\n\n請整合成最終任務清單：\n- 依每位成員的能力平衡分配（不能執行指令的成員，不要派需要跑指令或大範圍重構的工作）。\n- 每個任務指定一位審查人（reviewer），必須和負責人不同，盡量平均分配審查量。\n- 設定依賴順序；最後一個任務必須是「整合檢查與修正」。\n- 不要寫任何檔案。\n最後務必輸出：\n\`\`\`json\n{"rationale":"分工理由","tasks":[{"key":"T1","title":"","desc":"具體內容與完成標準","owner":"${idList(p)}","reviewer":"${idList(p)}","deps":["T?"]}]}\n\`\`\``,
-  confirm: (p, id) => `${header(p, id)}\n## 現在階段：確認分工\n主持人提出的分工如下：\n${planText(p)}\n\n請認真檢查分工是否合理（工作量、順序、誰適合做什麼、審查安排、有沒有漏掉的需求），有問題就直接提出。不要寫任何檔案。最後輸出：\n\`\`\`json\n{"agree":true,"comments":"意見；若不同意請具體寫要怎麼改"}\n\`\`\``,
-  revise: (p, id, comments) => `${header(p, id)}\n## 現在階段：修訂分工\n目前分工：\n${planText(p)}\n\n其他成員的意見：\n${comments}\n\n請參考意見修訂（可不全盤接受，但要說明）。不要寫任何檔案。最後輸出與之前相同格式：\n\`\`\`json\n{"rationale":"","tasks":[{"key":"T1","title":"","desc":"","owner":"","reviewer":"","deps":[]}]}\n\`\`\``,
-  execute: (p, id, t) => `${header(p, id)}\n## 全部分工\n${planText(p)}\n\n## 你現在的任務 [${t.key}] ${t.title}\n${t.desc}\n${t.lastReview ? `\n### 上次審查被退回，請修正：\n${t.lastReview}\n` : ''}\n請直接實作（建立/修改檔案）。先看既有檔案，避免覆蓋別人的成果；需要動到別人負責的部分時只做最小修改。完成後最後輸出：\n\`\`\`json\n{"summary":"做了什麼","files":["改動的檔案"]}\n\`\`\``,
+  propose: (p, id) => `${header(p, id)}\n## 現在階段：提案\n請分析需求，提出你建議的任務拆分（5~10 個任務，每個任務能在一次工作內完成）。\n先說清楚**你自己最擅長什麼、最適合接哪幾個任務、哪些應該交給其他成員**（看上面每位成員的能力）。並幫你自己規劃每一輪要做什麼。這階段不要寫任何檔案。\n${ROUND_RULE()}\n最後務必輸出一個 JSON 區塊：\n\`\`\`json\n{"analysis":"一段需求分析","myStrengths":"我擅長…，所以我最適合…","tasks":[{"title":"任務名","desc":"具體要做什麼、完成標準","suggestedOwner":"${idList(p)}","round":1}]}\n\`\`\``,
+  merge: (p, id, proposals) => `${header(p, id)}\n## 現在階段：律定分工（你是主持人）\n以下是各成員的提案：\n${proposals}\n\n請整合成最終任務清單與工作進度表：\n- **依每位成員的專長分工**：參考上面的成員能力和他們自己說的專長，把每個任務交給最擅長的人，並用一句話寫出為什麼（why）。不能執行指令的成員，不要派需要跑指令或大範圍重構的工作。\n- 工作量大致平均，不要讓某人閒著。\n- 每個任務指定一位審查人（reviewer），必須和負責人不同；盡量找懂這個領域的人審，審查量也要平均。\n- 為每個任務排定輪次（round：1、2、3…）並設定依賴順序；最後一個任務必須是「整合檢查與修正」。\n- 不要寫任何檔案。\n${ROUND_RULE()}\n最後務必輸出：\n\`\`\`json\n{"rationale":"分工理由與各輪重點","tasks":[{"key":"T1","title":"","desc":"具體內容與完成標準","owner":"${idList(p)}","why":"為什麼交給他","reviewer":"${idList(p)}","round":1,"deps":["T?"]}]}\n\`\`\``,
+  confirm: (p, id) => `${header(p, id)}\n## 現在階段：確認分工\n主持人提出的分工如下：\n${planText(p)}\n\n請認真檢查分工是否合理：是不是每個任務都交給最擅長的人？你自己的工作和每一輪的進度排得合理嗎？工作量、順序、審查安排、有沒有漏掉的需求？有問題就直接提出（例如「T3 比較適合我，因為…」）。不要寫任何檔案。最後輸出：\n\`\`\`json\n{"agree":true,"comments":"意見；若不同意請具體寫要怎麼改"}\n\`\`\``,
+  revise: (p, id, comments) => `${header(p, id)}\n## 現在階段：修訂分工\n目前分工：\n${planText(p)}\n\n其他成員的意見：\n${comments}\n\n請參考意見修訂（可不全盤接受，但要說明）。不要寫任何檔案。最後輸出與之前相同格式：\n\`\`\`json\n{"rationale":"","tasks":[{"key":"T1","title":"","desc":"","owner":"","why":"","reviewer":"","round":1,"deps":[]}]}\n\`\`\``,
+  execute: (p, id, t) => `${header(p, id)}\n## 全部分工\n${planText(p)}\n\n## 現在是第 ${p.round || 1} 輪。你現在的任務 [${t.key}] ${t.title}\n${t.desc}\n${t.why ? `（交給你的原因：${t.why}）\n` : ''}${t.lastReview ? `\n### 上次審查被退回，請修正：\n${t.lastReview}\n` : ''}\n請直接實作（建立/修改檔案）。先看既有檔案，避免覆蓋別人的成果；需要動到別人負責的部分時只做最小修改。完成後最後輸出：\n\`\`\`json\n{"summary":"做了什麼","files":["改動的檔案"]}\n\`\`\``,
   review: (p, id, t) => `${header(p, id)}\n## 全部分工\n${planText(p)}\n\n## 你要審查 ${agentName(t.owner)} 完成的任務 [${t.key}] ${t.title}\n任務內容：${t.desc}\n對方回報：${t.summary || '(無)'}\n改動檔案：${(t.files || []).join(', ') || '(未列)'}\n\n請實際讀檔檢查：是否達成完成標準、有無明顯 bug、是否破壞其他功能。不要修改檔案。小瑕疵可通過並寫建議；只有確實未完成或有會讓遊戲壞掉的問題才退回。最後輸出：\n\`\`\`json\n{"pass":true,"comment":"審查意見","issues":["具體問題"]}\n\`\`\``,
 };
 
@@ -552,6 +615,9 @@ const P = {
 // 流程（每個專案各自獨立）
 // ======================================================================
 async function call(p, id, kind, prompt, label) {
+  if (onQuota(id)) throw new QuotaError(`${agentName(id)} 額度尚未恢復`, state.quota[id].until);
+  const a0 = p.agents[id] || {};
+  if (a0.briefSince) { prompt += '\n\n' + briefText(p, id, a0.briefSince); p.agents[id].briefSince = null; }
   sendLive(p.id, id, '');
   setAgent(p, id, { status: kind === 'review' ? 'reviewing' : kind === 'execute' ? 'working' : 'thinking', activity: label, since: now(), lastActivity: label });
   try {
@@ -567,7 +633,7 @@ const waitWhilePaused = async p => { while (p.paused && isAlive(p)) await sleep(
 async function planPhase(p) {
   const alive = () => isAlive(p);
   const ids = members(p);
-  const lead = ids.includes(p.lead) ? p.lead : ids[0];
+  let lead = ids.includes(p.lead) ? p.lead : ids[0];
   p.lead = lead;
   p.phase = 'proposing'; push(p);
   addMsg(p, 'system', 'system', '開始提案', `成員：${ids.map(agentName).join('、')}。各自分析需求並提出任務拆分。主持人：${agentName(lead)}`);
@@ -575,34 +641,47 @@ async function planPhase(p) {
     try {
       const out = await call(p, id, 'propose', P.propose(p, id), '分析需求、提出提案');
       const j = extractJSON(out) || {};
-      addMsg(p, id, 'plan', '提案', ((j.analysis ? j.analysis + '\n\n' : '') + (j.tasks || []).map((t, i) => `${i + 1}. ${t.title}（建議：${t.suggestedOwner || '-'}）\n   ${t.desc || ''}`).join('\n')) || stripJSON(out));
+      addMsg(p, id, 'plan', '提案', ((j.myStrengths ? '💪 ' + j.myStrengths + '\n\n' : '') + (j.analysis ? j.analysis + '\n\n' : '') + (j.tasks || []).map((t, i) => `${i + 1}. ${t.round ? `[第${t.round}輪] ` : ''}${t.title}（建議：${t.suggestedOwner || '-'}）\n   ${t.desc || ''}`).join('\n')) || stripJSON(out));
       return `### ${agentName(id)} 的提案\n${j.tasks ? JSON.stringify(j, null, 1) : out.slice(-4000)}`;
     } catch (e) {
       if (!alive()) throw e;
-      addMsg(p, 'system', 'error', `${agentName(id)} 提案失敗`, e.message);
+      if (e.quota) markQuota(id, e.until, e.message);
+      else addMsg(p, 'system', 'error', `${agentName(id)} 提案失敗`, e.message);
       return `### ${agentName(id)} 的提案\n（失敗，未提供）`;
     }
   }));
   if (!alive()) return; await waitWhilePaused(p); if (!alive()) return;
   p.phase = 'negotiating'; push(p);
-  const mergeOut = await call(p, lead, 'merge', P.merge(p, lead, props.join('\n\n')), '整合提案、律定分工');
+  let lead2 = lead, mergeOut;
+  for (;;) {
+    if (onQuota(lead2)) { const alt = ids.find(i => !onQuota(i)); if (!alt) throw quotaFrom('全員額度用完', true); addMsg(p, 'system', 'system', '更換主持人', `${agentName(lead2)} 額度用完，改由 ${agentName(alt)} 主持分工。`); lead2 = alt; p.lead = alt; }
+    try { mergeOut = await call(p, lead2, 'merge', P.merge(p, lead2, props.join('\n\n')), '整合提案、律定分工'); break; }
+    catch (e) { if (!e.quota || !alive()) throw e; markQuota(lead2, e.until, e.message); }
+  }
+  lead = lead2;
   applyPlan(p, extractJSON(mergeOut), lead, '整合分工');
   for (let round = 0; round < 2 && alive() && p.tasks.length; round++) {
     await waitWhilePaused(p);
-    const results = await Promise.all(ids.filter(i => i !== lead).map(async r => {
-      const out = await call(p, r, 'confirm', P.confirm(p, r), '檢查分工');
+    const results = await Promise.all(ids.filter(i => i !== lead && !onQuota(i)).map(async r => {
+      let out;
+      try { out = await call(p, r, 'confirm', P.confirm(p, r), '檢查分工'); }
+      catch (e) { if (e.quota) { markQuota(r, e.until, e.message); return null; } throw e; }
       const j = extractJSON(out) || { agree: true, comments: stripJSON(out) };
       addMsg(p, r, 'discuss', j.agree ? '同意分工' : '提出修改', j.comments || stripJSON(out));
       return j.agree ? null : `${agentName(r)}：${j.comments}`;
     }));
     const objections = results.filter(Boolean);
     if (!objections.length || !alive()) break;
-    const out = await call(p, lead, 'merge', P.revise(p, lead, objections.join('\n')), '依意見修訂分工');
+    let out;
+    try { out = await call(p, lead, 'merge', P.revise(p, lead, objections.join('\n')), '依意見修訂分工'); }
+    catch (e) { if (e.quota) { markQuota(lead, e.until, e.message); break; } throw e; }
     applyPlan(p, extractJSON(out), lead, '修訂分工');
   }
   if (!alive()) return;
   if (!p.tasks.length) throw new Error('沒有得到有效的任務清單');
-  addMsg(p, 'system', 'system', '分工定案', `共 ${p.tasks.length} 項任務，開始執行。每項任務完成後由指定的審查人交叉審查。`);
+  p.round = 1;
+  const R = maxRound(p);
+  addMsg(p, 'system', 'system', '分工定案', `共 ${p.tasks.length} 項任務，分 ${R} 輪。每項任務完成後由指定的審查人交叉審查；${gapText()}。\n\n${roundSchedule(p)}`);
 }
 function applyPlan(p, j, lead, title) {
   if (!j || !Array.isArray(j.tasks) || !j.tasks.length) { addMsg(p, lead, 'discuss', title + '（格式錯誤）', '無法解析任務清單，保留原分工'); return; }
@@ -611,26 +690,42 @@ function applyPlan(p, j, lead, title) {
   j.tasks.forEach((t, i) => {
     const owner = ids.includes(t.owner) ? t.owner : ids[i % ids.length];
     const reviewer = ids.includes(t.reviewer) && (t.reviewer !== owner || ids.length === 1) ? t.reviewer : pickReviewer(p, owner, tasks);
-    tasks.push({ id: uid(), key: t.key || 'T' + (i + 1), title: t.title || '未命名', desc: t.desc || '', owner, reviewer, deps: Array.isArray(t.deps) ? t.deps.filter(d => typeof d === 'string') : [], status: 'todo', rounds: 0, history: [], summary: '', files: [], lastReview: '' });
+    const round = Math.max(1, Math.min(20, parseInt(t.round, 10) || 1));
+    tasks.push({ id: uid(), key: t.key || 'T' + (i + 1), title: t.title || '未命名', desc: t.desc || '', why: String(t.why || '').slice(0, 200), round, owner, reviewer, deps: Array.isArray(t.deps) ? t.deps.filter(d => typeof d === 'string') : [], status: 'todo', rounds: 0, history: [], summary: '', files: [], lastReview: '' });
   });
   p.tasks = tasks;
-  addMsg(p, lead, 'plan', title, (j.rationale || '') + '\n\n' + p.tasks.map(t => `[${t.key}] ${t.title} → ${agentName(t.owner)}（審查：${agentName(t.reviewer)}）`).join('\n'));
+  addMsg(p, lead, 'plan', title, (j.rationale || '') + '\n\n' + roundSchedule(p));
+}
+// 進度表：依輪次、依人列出
+function roundSchedule(p) {
+  const out = [];
+  for (let r = 1; r <= maxRound(p); r++) {
+    const ts = p.tasks.filter(t => (t.round || 1) === r); if (!ts.length) continue;
+    out.push(`【第 ${r} 輪】`);
+    for (const id of members(p)) {
+      const mine = ts.filter(t => t.owner === id); if (!mine.length) continue;
+      out.push(`  ${agentName(id)}：${mine.map(t => `[${t.key}] ${t.title}${t.why ? `（${t.why}）` : ''}`).join('；')}`);
+    }
+  }
+  return out.join('\n');
 }
 
 function taskLog(t, who, text) { t.history.push({ t: now(), who, text }); }
 function depsDone(p, t) {
   return t.deps.every(k => { const d = p.tasks.find(x => x.key === k); return !d || d.status === 'done' || d.status === 'failed'; });
 }
+const inRound = (p, t) => (t.round || 1) <= (p.round || 1);
 function nextWork(p, id) {
+  if (onQuota(id)) return null;
   const rev = p.tasks.find(t => t.reviewer === id && t.status === 'review');
   if (rev) return { type: 'review', t: rev };
-  const mine = p.tasks.find(t => t.owner === id && (t.status === 'rework' || t.status === 'todo') && depsDone(p, t));
+  const mine = p.tasks.find(t => t.owner === id && inRound(p, t) && (t.status === 'rework' || t.status === 'todo') && depsDone(p, t));
   if (mine) return { type: 'execute', t: mine };
   // 只有「真的卡死」才忽略依賴：沒人在忙、沒有待審，而且沒有任何任務的依賴已滿足
   const busy = Object.values(p.agents).some(a => a.status && a.status !== 'idle') || p.tasks.some(t => ['doing', 'review', 'reviewing'].includes(t.status));
-  const runnable = p.tasks.some(t => (t.status === 'rework' || t.status === 'todo') && depsDone(p, t));
+  const runnable = p.tasks.some(t => inRound(p, t) && !onQuota(t.owner) && (t.status === 'rework' || t.status === 'todo') && depsDone(p, t));
   if (!busy && !runnable) {
-    const any = p.tasks.find(t => t.owner === id && (t.status === 'rework' || t.status === 'todo'));
+    const any = p.tasks.find(t => t.owner === id && inRound(p, t) && (t.status === 'rework' || t.status === 'todo'));
     if (any) return { type: 'execute', t: any };
   }
   return null;
@@ -640,7 +735,7 @@ async function worker(p, id) {
   while (alive()) {
     await waitWhilePaused(p);
     if (!alive()) return;
-    if (p.tasks.every(t => t.status === 'done' || t.status === 'failed')) return;
+    if (p.tasks.filter(t => inRound(p, t)).every(t => t.status === 'done' || t.status === 'failed')) return; // 這一輪做完
     if (!agentCfg(id)) { // 成員被移除：把他的工作交給其他人
       for (const t of p.tasks) { if (t.owner === id && t.status !== 'done') { t.owner = members(p)[0]; } if (t.reviewer === id) t.reviewer = pickReviewer(p, t.owner); }
       p.members = members(p); push(p); return;
@@ -681,6 +776,7 @@ async function worker(p, id) {
     } catch (e) {
       if (!alive()) return;
       t.status = w.type === 'execute' ? (t.rounds ? 'rework' : 'todo') : 'review';
+      if (e.quota) { taskLog(t, 'system', `${agentName(id)} 額度用完，工作轉交`); markQuota(id, e.until, e.message); push(p); continue; }
       t.errors = (t.errors || 0) + 1;
       addMsg(p, 'system', 'error', `${agentName(id)} 執行失敗`, e.message);
       if (t.errors >= 3) { t.status = 'failed'; taskLog(t, 'system', '連續失敗 3 次，標記失敗'); }
@@ -694,15 +790,107 @@ async function runProject(p) {
   try {
     if (!p.tasks.length) await planPhase(p);
     if (!alive()) return;
-    p.phase = 'executing'; push(p);
-    await Promise.all(members(p).map(id => worker(p, id)));
-    if (!alive()) return;
-    p.phase = 'done'; p.finishedAt = now();
+    p.round = p.round || 1;
+    for (;;) {
+      p.phase = 'executing'; p.waitUntil = null; push(p);
+      await Promise.all(members(p).map(id => worker(p, id)));
+      if (!alive()) return;
+      const left = p.tasks.filter(t => t.status !== 'done' && t.status !== 'failed');
+      if (!left.length) break;
+      const next = Math.min(...left.map(t => t.round || 1));
+      if (next <= p.round) { p.round = next; continue; }
+      const gap = +state.settings.roundGapHours || 0;
+      if (gap > 0) {
+        p.phase = 'waiting'; p.nextRound = next; p.waitUntil = now() + gap * 3600000;
+        addMsg(p, 'system', 'system', `✅ 第 ${p.round} 輪完成，休息中`, `第 ${next} 輪預定 ${hm(p.waitUntil)} 開始（約 ${gap} 小時後，等額度恢復）。想提早可按「立即開始下一輪」。\n\n下一輪的工作：\n${roundSchedule({ ...p, tasks: p.tasks.filter(t => (t.round || 1) === next) })}`);
+        return;
+      }
+      p.round = next;
+      addMsg(p, 'system', 'system', `▶️ 第 ${next} 輪開始`, roundSchedule({ ...p, tasks: p.tasks.filter(t => (t.round || 1) === next) }));
+    }
+    p.phase = 'done'; p.finishedAt = now(); p.waitUntil = null;
     addMsg(p, 'system', 'system', '🎉 專案完成', '全部任務完成，可在「預覽」或「檔案」查看成果。');
   } catch (e) {
     if (!alive()) return;
+    if (e.quota) { // 全員額度用完：等最早恢復的人回來再繼續
+      p.phase = 'waiting'; p.nextRound = null; p.waitUntil = earliestReturn(members(p)) || e.until;
+      addMsg(p, 'system', 'system', '⏳ 全員額度用完，暫停', `預計 ${hm(p.waitUntil)} 有人恢復後自動繼續。`); return;
+    }
     p.phase = 'error'; addMsg(p, 'system', 'error', '流程中斷', e.message);
   } finally { p.runningLoop = false; if (state.projects[p.id] === p) push(p); }
+}
+function earliestReturn(ids) {
+  const ts = ids.map(id => state.quota[id] && state.quota[id].until).filter(Boolean);
+  return ts.length ? Math.min(...ts) : null;
+}
+// 某位成員額度用完：記下恢復時間，並把他手上還沒開始的工作分給其他人
+function markQuota(id, until, why) {
+  const first = !onQuota(id);
+  state.quota[id] = { until: Math.max(until || 0, now() + 60000), since: (state.quota[id] && onQuota(id) && state.quota[id].since) || now(), why: String(why || '').slice(0, 200) };
+  if (!first) { pushMeta(); return; }
+  for (const p of Object.values(state.projects)) {
+    if (!p.members.includes(id) || p.phase === 'done') continue;
+    p.agents[id] = { ...(p.agents[id] || {}), status: 'idle', activity: '', taskId: null, quota: true };
+    const others = members(p).filter(x => x !== id && !onQuota(x));
+    const moved = [], rev = [];
+    if (others.length) {
+      const load = x => p.tasks.filter(t => t.owner === x && t.status !== 'done' && t.status !== 'failed').length;
+      for (const t of p.tasks) {
+        if (t.owner === id && (t.status === 'todo' || t.status === 'rework')) {
+          const to = others.reduce((b, x) => (load(x) < load(b) ? x : b), others[0]);
+          t.originalOwner = t.originalOwner || id; t.owner = to; moved.push(`[${t.key}] → ${agentName(to)}`);
+          taskLog(t, 'system', `${agentName(id)} 額度用完，暫時交給 ${agentName(to)}`);
+          if (t.reviewer === to) t.reviewer = pickReviewer(p, to);
+        }
+        if (t.reviewer === id && t.status !== 'done' && t.status !== 'failed') {
+          t.reviewer = pickReviewer(p, t.owner); rev.push(`[${t.key}] → ${t.reviewer === t.owner ? agentName(t.owner) + '（暫時自審）' : agentName(t.reviewer)}`);
+        }
+      }
+    }
+    addMsg(p, 'system', 'system', `⏳ ${agentName(id)} 額度用完`, `預計 ${hm(state.quota[id].until)} 恢復。` +
+      (others.length ? (moved.length ? `\n工作暫時分擔：${moved.join('、')}` : '') + (rev.length ? `\n審查改由：${rev.join('、')}` : '') + (!moved.length && !rev.length ? '\n他手上沒有待做的工作。' : '')
+        : '\n其他成員也都沒有額度，等恢復後自動繼續。'));
+  }
+  pushMeta();
+}
+// 額度恢復：回到團隊、拿回還沒人動的工作，下一次呼叫時先看離開期間的進度
+function restoreQuota(id) {
+  const q = state.quota[id]; delete state.quota[id];
+  for (const p of Object.values(state.projects)) {
+    if (!p.members.includes(id) || p.phase === 'done') continue;
+    const back = [];
+    for (const t of p.tasks) if (t.originalOwner === id && t.status === 'todo') {
+      t.owner = id; delete t.originalOwner; back.push(`[${t.key}]`);
+      if (t.reviewer === id) t.reviewer = pickReviewer(p, id);
+      taskLog(t, 'system', `${agentName(id)} 額度恢復，任務歸還`);
+    }
+    p.agents[id] = { ...(p.agents[id] || {}), quota: false, briefSince: q ? q.since : now() };
+    addMsg(p, 'system', 'system', `✅ ${agentName(id)} 額度恢復，回到團隊`, (back.length ? `歸還還沒開始的工作：${back.join('、')}。` : '') + '下一個工作開始前，會先收到他離開期間的新進度。');
+  }
+  pushMeta();
+}
+function briefText(p, id, since) {
+  const evs = p.messages.filter(m => m.t >= since && ['work', 'review', 'plan', 'boss'].includes(m.kind) || (m.t >= since && m.kind === 'system' && /輪|額度/.test(m.title)));
+  const lines = evs.slice(-30).map(m => `- ${hm(m.t)} ${m.from === 'boss' ? '老闆' : m.from === 'system' ? '系統' : agentName(m.from)}：${m.title}${m.kind === 'boss' ? '：' + m.text.slice(0, 200) : ''}`);
+  const mine = p.tasks.filter(t => t.owner === id && t.status !== 'done');
+  return `## 你因為額度用完離開了一段時間（${hm(since)} 起），這段期間的新進度\n${lines.join('\n') || '- （沒有新進度）'}\n\n目前輪次：第 ${p.round || 1} 輪。你手上的工作：${mine.map(t => `[${t.key}] ${t.title}（第${t.round || 1}輪）`).join('、') || '無'}。\n請先掌握上面的變化，避免重做或覆蓋別人已完成的部分。`;
+}
+// 排程器：每 15 秒檢查一次額度恢復與下一輪開始時間
+setInterval(() => {
+  for (const [id, q] of Object.entries(state.quota)) if (q.until <= now()) restoreQuota(id);
+  for (const p of Object.values(state.projects)) {
+    if (p.phase !== 'waiting' || !p.waitUntil || p.waitUntil > now() || p.runningLoop) continue;
+    startNextRound(p);
+  }
+}, 15000);
+function startNextRound(p) {
+  p.waitUntil = null;
+  if (p.nextRound && p.nextRound > (p.round || 1)) {
+    p.round = p.nextRound; p.nextRound = null;
+    addMsg(p, 'system', 'system', `▶️ 第 ${p.round} 輪開始`, roundSchedule({ ...p, tasks: p.tasks.filter(t => (t.round || 1) === p.round) }));
+  } else addMsg(p, 'system', 'system', '▶️ 繼續', '從目前進度繼續。');
+  p.phase = p.tasks.length ? 'executing' : 'idle';
+  startLoop(p);
 }
 function startLoop(p) {
   if (!p || p.runningLoop) return;
@@ -752,6 +940,7 @@ async function checkAgent(id, deep) {
       } else r = await exec(cfg.cmd, ['-p', '--output-format', 'text'], 120000, '只回覆兩個字：OK');
       h.loggedIn = r.ok && /ok/i.test(r.out);
       h.detail = r.out.slice(-300);
+      if (!h.loggedIn && QUOTA_RE.test(r.out) && !/log ?in|auth|login|登入/i.test(r.out)) { h.loggedIn = true; markQuota(id, parseReset(r.out), r.out); }
     }
   }
   state.agentHealth[id] = { ...(state.agentHealth[id] || {}), ...h };
@@ -855,6 +1044,8 @@ function updateSettings(b, req) {
   if (b.maxReviewRounds != null) s.maxReviewRounds = Math.max(0, Math.min(5, +b.maxReviewRounds || 0));
   if (b.timeoutMin) s.timeoutMin = Math.max(1, +b.timeoutMin);
   if (b.maxTokens) s.maxTokens = Math.max(1024, Math.min(65536, +b.maxTokens));
+  if (b.autonomy) s.autonomy = b.autonomy === 'safe' ? 'safe' : 'full';
+  if (b.roundGapHours != null && b.roundGapHours !== '') s.roundGapHours = Math.max(0, Math.min(48, +b.roundGapHours || 0));
   if (b.agents) for (const [id, a] of Object.entries(b.agents)) {
     const cur = s.agents[id]; if (!cur) continue;
     if (a.enabled != null) cur.enabled = !!a.enabled;
@@ -864,8 +1055,8 @@ function updateSettings(b, req) {
       if (a.model) cur.model = String(a.model).trim();
       if (a.apiKey) cur.apiKey = String(a.apiKey).trim();
       if (a.clearKey) cur.apiKey = '';
-      if (a.desc != null && !cur.builtin) cur.desc = String(a.desc).slice(0, 200);
     } else if (a.cmd && isLocal(req)) cur.cmd = String(a.cmd).trim(); // 只能在主機本機改指令路徑
+    if (a.desc != null && String(a.desc).trim()) { cur.desc = String(a.desc).trim().slice(0, 300); cur.descCustom = true; } // 專長：給主持人分工參考
   }
   if (b.addAgent) {
     const a = b.addAgent;
@@ -941,17 +1132,37 @@ const server = http.createServer(async (req, res) => {
         if (!isLocal(req) && agentCfg(m[1]).type !== 'openai') return json(res, { opened: false, cmd: '請在主機上操作登入' });
         return json(res, openLogin(m[1]));
       }
+      if (p === '/api/browse') { // 資料夾瀏覽器（選專案資料夾用）
+        let dir = String(u.searchParams.get('path') || b.path || '').trim();
+        if (!dir) {
+          const roots = IS_WIN ? 'CDEFGHIJ'.split('').map(l => l + ':\\').filter(d => { try { fs.accessSync(d); return true; } catch { return false; } }) : ['/'];
+          return json(res, { path: '', parent: null, dirs: [...(state.settings.recentDirs || []).map(d => ({ name: '🕘 ' + d, path: d })), { name: '🏠 ' + os.homedir(), path: os.homedir() }, ...roots.map(d => ({ name: '💽 ' + d, path: d }))] });
+        }
+        dir = path.resolve(dir);
+        try {
+          const dirs = fs.readdirSync(dir, { withFileTypes: true }).filter(e => e.isDirectory() && !e.name.startsWith('.') && !['node_modules', '$RECYCLE.BIN', 'System Volume Information'].includes(e.name))
+            .map(e => ({ name: e.name, path: path.join(dir, e.name) })).sort((a, b2) => a.name.localeCompare(b2.name)).slice(0, 500);
+          const parent = path.dirname(dir); return json(res, { path: dir, parent: parent !== dir ? parent : '', dirs });
+        } catch (e) { return json(res, { error: '無法開啟：' + e.message }, 400); }
+      }
       if (p === '/api/project/new') {
         const ready = readyAgents();
         const chosen = Array.isArray(b.members) && b.members.length ? b.members.filter(id => ready.includes(id)) : ready;
         if (!chosen.length) return json(res, { error: '沒有可用的成員：請先登入 Claude Code / Codex，或設定 NVIDIA 金鑰' }, 400);
         const id = new Date().toISOString().slice(0, 16).replace(/[-:T]/g, '') + '-' + uid().slice(0, 4);
-        const dir = path.join(WS_ROOT, id); fs.mkdirSync(dir, { recursive: true });
+        let dir = path.join(WS_ROOT, id), customDir = false;
+        if (b.dir && String(b.dir).trim()) {
+          dir = path.resolve(String(b.dir).trim());
+          try { fs.mkdirSync(dir, { recursive: true }); if (!fs.statSync(dir).isDirectory()) throw new Error(); } catch { return json(res, { error: '無法使用這個資料夾：' + dir }, 400); }
+          if (dir === path.parse(dir).root || dir === os.homedir()) return json(res, { error: '不能直接用整個磁碟或使用者主資料夾，請指定一個專案資料夾' }, 400);
+          customDir = true;
+        } else fs.mkdirSync(dir, { recursive: true });
         const agents = {}; for (const a of chosen) agents[a] = { status: 'idle', activity: '', taskId: null };
         const pr = { id, title: String(b.title || '未命名遊戲').slice(0, 60), brief: String(b.brief || ''), dir, createdAt: now(), phase: 'idle', tasks: [], messages: [], agents, members: chosen,
-          lead: chosen.includes(b.lead) ? b.lead : chosen.includes(state.settings.lead) ? state.settings.lead : chosen[0] };
+          lead: chosen.includes(b.lead) ? b.lead : chosen.includes(state.settings.lead) ? state.settings.lead : chosen[0], customDir, round: 1 };
+        if (customDir) { state.settings.recentDirs = [dir, ...(state.settings.recentDirs || []).filter(d => d !== dir)].slice(0, 8); }
         state.projects[id] = pr; state.order.unshift(id);
-        fs.writeFileSync(path.join(dir, 'BRIEF.md'), `# ${pr.title}\n\n${pr.brief}\n`);
+        if (!customDir) fs.writeFileSync(path.join(dir, 'BRIEF.md'), `# ${pr.title}\n\n${pr.brief}\n`);
         push(pr); startLoop(pr); return json(res, { ok: true, id });
       }
       // 以下都需要指定專案
@@ -963,11 +1174,12 @@ const server = http.createServer(async (req, res) => {
         pr.stopped = true; pr.paused = false; stopProject(pr);
         for (const t of pr.tasks) if (t.status === 'doing') t.status = t.rounds ? 'rework' : 'todo'; else if (t.status === 'reviewing') t.status = 'review';
         for (const a of Object.values(pr.agents)) Object.assign(a, { status: 'idle', activity: '', taskId: null });
-        pr.phase = pr.phase === 'done' ? 'done' : 'stopped';
+        pr.phase = pr.phase === 'done' ? 'done' : 'stopped'; pr.waitUntil = null;
         addMsg(pr, 'system', 'system', '已停止', '老闆按下停止。可按「繼續」從目前進度接著做。'); return json(res, { ok: true });
       }
       if (p === '/api/project/resume') {
         pr.paused = false;
+        if (pr.phase === 'waiting' && !pr.runningLoop) { startNextRound(pr); return json(res, { ok: true }); }
         if (pr.runningLoop && !pr.stopped) { push(pr); return json(res, { ok: true }); }
         for (let i = 0; i < 60 && pr.runningLoop; i++) await sleep(500);
         if (pr.phase === 'stopped' || pr.phase === 'error') pr.phase = pr.tasks.length ? 'executing' : 'idle';
@@ -979,6 +1191,12 @@ const server = http.createServer(async (req, res) => {
         delete state.projects[pid]; state.order = state.order.filter(x => x !== pid);
         broadcast('removed', { id: pid }); pushMeta();
         return json(res, { ok: true, note: '專案已從清單移除，檔案仍保留在 workspace 資料夾' });
+      }
+      if (p === '/api/project/nextround') { if (pr.phase === 'waiting') startNextRound(pr); return json(res, { ok: true }); }
+      if (p === '/api/agent/quota') { // 手動標記 / 清除某位成員的額度狀態
+        if (!agentCfg(b.id)) return json(res, { error: 'no agent' }, 400);
+        if (b.clear) { if (state.quota[b.id]) restoreQuota(b.id); } else markQuota(b.id, now() + (+b.hours || state.settings.roundGapHours || 5) * 3600000, '老闆手動標記');
+        return json(res, { ok: true });
       }
       if (p === '/api/project/rename') { if (b.title) pr.title = String(b.title).slice(0, 60); push(pr); return json(res, { ok: true }); }
       if (p === '/api/message') { addMsg(pr, 'boss', 'boss', '老闆指示', b.text || ''); return json(res, { ok: true }); }
@@ -998,7 +1216,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (p === '/api/task/add') {
         const ids = members(pr); const owner = ids.includes(b.owner) ? b.owner : ids[0];
-        const t = { id: uid(), key: 'T' + (pr.tasks.length + 1), title: b.title || '新任務', desc: b.desc || '', owner, reviewer: pickReviewer(pr, owner), deps: [], status: 'todo', rounds: 0, history: [], summary: '', files: [], lastReview: '' };
+        const t = { id: uid(), key: 'T' + (pr.tasks.length + 1), title: b.title || '新任務', desc: b.desc || '', round: pr.round || 1, owner, reviewer: pickReviewer(pr, owner), deps: [], status: 'todo', rounds: 0, history: [], summary: '', files: [], lastReview: '' };
         pr.tasks.push(t); taskLog(t, 'boss', '老闆新增任務');
         if (pr.phase === 'done') pr.phase = 'executing';
         push(pr); if (!pr.runningLoop && pr.phase !== 'stopped') startLoop(pr); return json(res, t);

@@ -4,12 +4,19 @@
 
 **每開一個專案，就會建立一組自己的成員**（例如 Claude Code、Codex、NVIDIA 各一位），多個專案可以同時進行、互不干擾。
 
+## 重點功能
+- **一句指令開工**：上方指令框輸入要做的事，三個 AI 同時思考、說明各自專長並提案，主持人依專長分工。
+- **輪次排程**：分工時排好「第 1、2、3… 輪」，每輪做完休息（預設 5 小時，配合 Claude / Codex 額度週期），時間到自動開始下一輪。
+- **額度用完自動分擔**：偵測到 usage limit / rate limit，就把那位還沒做的工作分給其他人；額度恢復後他回到團隊、拿回還沒人動的工作，並先收到離開期間的進度簡報。
+- **指定資料夾＋完全自主**：可以讓 AI 直接在你指定的資料夾工作；完全自主模式下 Claude（bypassPermissions）、Codex（不設沙盒）、API 成員（可執行指令）都不會停下來詢問。
+- **即時進度**：三個 AI 並排顯示正在讀寫哪個檔、跑什麼指令。
+
 ## 可用的 AI 成員
 | 成員 | 類型 | 怎麼接 |
 |---|---|---|
 | Claude Code | 本機 CLI（自己讀寫檔、跑指令） | `npm i -g @anthropic-ai/claude-code`，用 Claude Pro/Max 帳號登入 |
 | Codex | 本機 CLI（自己讀寫檔、跑指令） | `npm i -g @openai/codex`，用 ChatGPT 帳號登入 |
-| NVIDIA | API（工作室代為讀寫檔，不能跑指令） | 到 https://build.nvidia.com/settings/api-keys 免費產生 `nvapi-` 金鑰 |
+| NVIDIA | API（工作室代為讀寫檔；完全自主模式可跑指令） | 到 https://build.nvidia.com/settings/api-keys 免費產生 `nvapi-` 金鑰 |
 | 其他 | API | 設定 →「＋ 新增 AI」：任何 OpenAI 相容服務（OpenRouter、Groq、DeepSeek、本機 Ollama…） |
 
 API 型成員的運作方式：工作室把專案檔案內容附在提示裡，模型用 `<<<FILE>>>`（整檔）或 `<<<EDIT>>>`（搜尋取代）格式回覆，工作室替它寫入，寫入失敗會回報給模型重試。實際寫入了哪些檔案以工作室紀錄為準，修改沒套用成功時會在回報裡標 ⚠️，讓審查人看得到。
@@ -64,4 +71,4 @@ Windows：雙擊 `啟動工作室.bat`
 - 狀態與金鑰：`data/state.json`（重開後可按「繼續」接著做）。金鑰只存在主機上，不會傳到瀏覽器。
 - `.env`：存取密碼與 Tunnel 權杖。`data/`、`.env`、`workspace/` 都不會上傳到 GitHub。
 
-⚠️ 正式模式下 Claude Code / Codex 會在 `workspace/` 內自動讀寫檔案、執行指令（Claude 用 bypassPermissions、Codex 用 workspace-write 沙盒），請勿把工作室放在含重要資料的資料夾。同時跑多個專案時，每個專案都會各自呼叫 AI，訂閱額度消耗會跟著倍增。密碼請用夠長、別人猜不到的組合；對外開放時建議加上 Cloudflare Access。
+⚠️ 完全自主模式（預設）下，AI 能在專案資料夾內自由讀寫、裝套件、執行任何指令（Claude 用 bypassPermissions、Codex 用 --dangerously-bypass-approvals-and-sandbox）。指定既有資料夾前請先用 git 或複製備份；需要限制時到 ⚙ 改成安全模式。同時跑多個專案時，每個專案都會各自呼叫 AI，訂閱額度消耗會跟著倍增。密碼請用夠長、別人猜不到的組合；對外開放時建議加上 Cloudflare Access。

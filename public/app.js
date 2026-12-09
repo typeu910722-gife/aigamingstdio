@@ -9,7 +9,7 @@ const cur = () => (curPid && PROJ[curPid]) || null;
 const papi = (p, body = {}) => api(p, { ...body, pid: curPid });
 
 const PHASES = [['proposing', '提案'], ['negotiating', '律定分工'], ['executing', '執行與互審'], ['done', '完成']];
-const PHASE_TXT = { idle: '準備中', proposing: '提案中', negotiating: '分工中', executing: '執行中', done: '完成', stopped: '已停止', error: '出錯' };
+const PHASE_TXT = { idle: '準備中', proposing: '提案中', negotiating: '分工中', executing: '執行中', waiting: '休息中', done: '完成', stopped: '已停止', error: '出錯' };
 const STATUS = { idle: '閒置', thinking: '思考中', working: '實作中', reviewing: '審查中' };
 const TS = { todo: '待辦', doing: '進行中', review: '待審查', reviewing: '審查中', rework: '退回修改', done: '完成', failed: '失敗' };
 const COLS = [['todo', '待辦', ['todo']], ['doing', '進行中', ['doing']], ['review', '審查中', ['review', 'reviewing']], ['rework', '退回修改', ['rework']], ['done', '完成', ['done', 'failed']]];
@@ -21,6 +21,8 @@ const initial = id => id === 'boss' ? '闆' : id === 'system' ? '⚙' : name(id)
 const ago = t => { const s = Math.floor((Date.now() - t) / 1000); return s < 60 ? s + ' 秒' : s < 3600 ? Math.floor(s / 60) + ' 分' : Math.floor(s / 3600) + ' 小時 ' + Math.floor(s % 3600 / 60) + ' 分'; };
 const dur = ms => { const s = Math.floor(ms / 1000); return s < 60 ? s + ' 秒' : s < 3600 ? Math.floor(s / 60) + ' 分' : Math.floor(s / 3600) + ' 時 ' + Math.floor(s % 3600 / 60) + ' 分'; };
 const hm = t => new Date(t).toLocaleTimeString('zh-TW', { hour: '2-digit', minute: '2-digit' });
+const quotaOf = id => { const q = META.quota && META.quota[id]; return q && q.until > Date.now() ? q : null; };
+const cd = until => { const s = Math.max(0, Math.floor((until - Date.now()) / 1000)); return `${Math.floor(s / 3600)}:${String(Math.floor(s % 3600 / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
 const chip = id => `<span class="chip" style="--c:${color(id)}">${esc(name(id))}</span>`;
 
 // ---------- SSE ----------
@@ -56,8 +58,8 @@ function render() {
   $('#modeTag').textContent = META.settings.mode === 'sim' ? '模擬模式' : '';
   $('#projTitle').textContent = p ? p.title : '尚未開案';
   renderProjbar();
-  const pi = p ? PHASES.findIndex(x => x[0] === p.phase) : -1;
-  $('#steps').innerHTML = PHASES.map(([k, l], i) => `<li class="${pi === i ? 'cur' : pi > i ? 'done' : ''}">${pi > i ? '✓ ' : ''}${l}</li>`).join('') + (p && ['stopped', 'error'].includes(p.phase) ? `<li class="cur" style="background:var(--bad);color:#fff">${PHASE_TXT[p.phase]}</li>` : '') + (p && p.paused ? '<li class="cur" style="background:var(--warn)">暫停中</li>' : '');
+  const pi = p ? PHASES.findIndex(x => x[0] === (p.phase === 'waiting' ? 'executing' : p.phase)) : -1;
+  $('#steps').innerHTML = PHASES.map(([k, l], i) => `<li class="${pi === i ? 'cur' : pi > i ? 'done' : ''}">${pi > i ? '✓ ' : ''}${l}</li>`).join('') + (p && ['stopped', 'error'].includes(p.phase) ? `<li class="cur" style="background:var(--bad);color:#fff">${PHASE_TXT[p.phase]}</li>` : '') + (p && p.phase === 'waiting' ? `<li class="cur" style="background:var(--info);color:#fff">休息中・${hm(p.waitUntil)} 開始</li>` : '') + (p && p.tasks.length > 0 && (p.tasks.some(t => (t.round || 1) > 1)) ? `<li>第 ${p.round || 1}/${Math.max(...p.tasks.map(t => t.round || 1))} 輪</li>` : '') + (p && p.paused ? '<li class="cur" style="background:var(--warn)">暫停中</li>' : '');
   const sum = p && META.projects.find(x => x.id === p.id);
   const pct = sum ? sum.pct : 0;
   $('#overallBar').style.width = pct + '%'; $('#overallPct').textContent = pct + '%';
@@ -81,6 +83,8 @@ function renderProjbar() {
 
 function healthBadges(id, a) {
   const h = META.agentHealth[id] || {};
+  const q = quotaOf(id);
+  if (q) return `<span class="bd bad">⏳ 額度用完・${hm(q.until)} 恢復</span>`;
   if (META.settings.mode === 'sim') return '<span class="bd">模擬</span>';
   if (a.type === 'openai') {
     return `<span class="bd ${a.hasKey ? 'ok' : 'bad'}">${a.hasKey ? '已設定金鑰' : '未設定金鑰'}</span>` +
@@ -118,7 +122,7 @@ function renderAgents() {
       <div class="stats"><div><b>${done}/${tasks.length}</b><span>負責完成</span></div><div><b>${reviews}</b><span>已審查</span></div><div><b>${pend}</b><span>待我審</span></div></div>
       ${tasks.length ? `<ul class="mytasks">${tasks.map(t => `<li class="${st.taskId === t.id ? 'cur' : ''}" onclick="openTask('${t.id}')">${icon(t.status)} <span>[${esc(t.key)}] ${esc(t.title)}</span></li>`).join('')}</ul>` : ''}
       <details class="live" data-id="${id}" ${busy || openLive.has(id) ? 'open' : ''}><summary>即時輸出</summary><pre id="live-${id}">${esc(liveTxt || '（目前沒有輸出）')}</pre></details>` : ''}
-      <div class="btns"><button class="ghost" onclick="checkAgent('${id}', this)">測試連線</button>${a.type === 'openai' ? `<button class="ghost" onclick="openKey('${id}')">${a.hasKey ? '設定' : '設定金鑰'}</button>` : `<button class="ghost" onclick="loginAgent('${id}')">登入</button>`}</div>
+      <div class="btns"><button class="ghost" onclick="checkAgent('${id}', this)">測試連線</button>${cur() && inProj ? `<button class="ghost" onclick="toggleQuota('${id}')">${quotaOf(id) ? '額度恢復了' : '額度用完'}</button>` : ''}${a.type === 'openai' ? `<button class="ghost" onclick="openKey('${id}')">${a.hasKey ? '設定' : '設定金鑰'}</button>` : `<button class="ghost" onclick="loginAgent('${id}')">登入</button>`}</div>
     </div>`;
   }).join('');
 }
@@ -132,28 +136,34 @@ function renderLive() {
   // 記住每格的捲動位置，重畫後還原
   const scroll = {};
   g.querySelectorAll('pre[id^="lv-"]').forEach(el => scroll[el.id] = { top: el.scrollTop, stick: el.scrollHeight - el.scrollTop - el.clientHeight < 60 });
-  const phaseTip = { proposing: '三位同時分析指令、各自提案', negotiating: '主持人整合提案，其他人檢查分工', executing: '同時動手，完成的互相審查', done: '全部完成', stopped: '已停止', error: '流程出錯' }[p.phase] || '';
+  const R = p.tasks.length ? Math.max(...p.tasks.map(t => t.round || 1)) : 0;
+  const phaseTip = { proposing: '各自分析指令、說明專長並提案', negotiating: '主持人依專長分工、排輪次，其他人檢查', executing: `${R > 1 ? `第 ${p.round || 1}/${R} 輪・` : ''}同時動手，完成的互相審查`, done: '全部完成', stopped: '已停止', error: '流程出錯',
+    waiting: `第 ${p.round || 1} 輪完成。${p.nextRound ? `第 ${p.nextRound} 輪` : '工作'}在 ${hm(p.waitUntil)} 開始（剩 <span class="cdn" data-until="${p.waitUntil}">${cd(p.waitUntil)}</span>）<button class="mini" onclick="papi('/api/project/nextround')">立即開始</button>` }[p.phase] || '';
   const ids = p.members.filter(id => META.settings.agents[id]);
   g.style.setProperty('--n', Math.min(ids.length, 3));
-  g.innerHTML = `<div class="livetip">${phaseTip ? `<b>${esc(PHASE_TXT[p.phase] || '')}</b>　${esc(phaseTip)}` : ''}</div>` + ids.map(id => {
+  g.innerHTML = `<div class="livetip">${phaseTip ? `<b>${esc(PHASE_TXT[p.phase] || '')}</b>　${phaseTip}` : ''}${p.customDir ? `<span class="dirtag" title="${esc(p.dir)}">📁 ${esc(p.dir)}</span>` : ''}</div>` + ids.map(id => {
     const a = META.settings.agents[id], st = p.agents[id] || { status: 'idle' };
     const busy = st.status && st.status !== 'idle';
     const mine = p.tasks.filter(t => t.owner === id), done = mine.filter(t => t.status === 'done').length;
     const pend = p.tasks.filter(t => t.reviewer === id && (t.status === 'review' || t.status === 'reviewing')).length;
     const task = st.taskId && p.tasks.find(t => t.id === st.taskId);
-    return `<div class="lcard ${busy ? 'busy ' + st.status : ''}" style="--c:${a.color}">
+    const q = quotaOf(id);
+    return `<div class="lcard ${busy ? 'busy ' + st.status : ''} ${q ? 'quota' : ''}" style="--c:${a.color}">
       <div class="lh"><div class="av ${busy ? 'busy' : ''}">${esc(a.name[0])}</div>
         <div class="ln"><b>${esc(a.name)}</b><small>${a.type === 'openai' ? esc(a.model || '') : TYPE_TXT[a.type]}</small></div>
-        <span class="pill ${st.status || 'idle'}">${STATUS_ICON[st.status || 'idle']} ${STATUS[st.status || 'idle']}</span></div>
-      <div class="lact">${busy ? `${esc(st.activity)}<span class="tick" data-since="${st.since}">${dur(Date.now() - st.since)}</span>` : `<span class="el">${st.lastActivity ? '剛完成：' + esc(st.lastActivity) : '等待工作'}</span>`}</div>
-      ${task ? `<div class="ltask" onclick="openTask('${task.id}')">[${esc(task.key)}] ${esc(task.desc).slice(0, 120)}</div>` : ''}
+        ${q ? `<span class="pill quota">⏳ 額度用完</span>` : `<span class="pill ${st.status || 'idle'}">${STATUS_ICON[st.status || 'idle']} ${STATUS[st.status || 'idle']}</span>`}</div>
+      <div class="lact">${q ? `<span class="el">約 ${hm(q.until)} 恢復（剩 <span class="cdn" data-until="${q.until}">${cd(q.until)}</span>），工作已由其他人分擔</span>` : busy ? `${esc(st.activity)}<span class="tick" data-since="${st.since}">${dur(Date.now() - st.since)}</span>` : `<span class="el">${st.lastActivity ? '剛完成：' + esc(st.lastActivity) : '等待工作'}</span>`}</div>
+      ${task ? `<div class="ltask" onclick="openTask('${task.id}')">[${esc(task.key)}] ${esc(task.desc).slice(0, 120)}${task.why ? `<br><span class="why">💪 ${esc(task.why)}</span>` : ''}</div>` : `<div class="strength">💪 ${esc(a.desc || '')}</div>`}
       <div class="lstat"><span>負責 <b>${done}/${mine.length}</b></span><span>待我審 <b>${pend}</b></span><div class="bar"><i style="width:${mine.length ? done / mine.length * 100 : 0}%;background:${a.color}"></i></div></div>
       <pre id="lv-${id}" class="lout">${esc(live[curPid + ':' + id] || (busy ? '（等待輸出…）' : '（目前沒有輸出）'))}</pre>
     </div>`;
   }).join('');
   g.querySelectorAll('pre[id^="lv-"]').forEach(el => { const s0 = scroll[el.id]; el.scrollTop = !s0 || s0.stick ? el.scrollHeight : s0.top; });
 }
-setInterval(() => document.querySelectorAll('.tick[data-since]').forEach(el => el.textContent = dur(Date.now() - +el.dataset.since)), 1000);
+setInterval(() => {
+  document.querySelectorAll('.tick[data-since]').forEach(el => el.textContent = dur(Date.now() - +el.dataset.since));
+  document.querySelectorAll('.cdn[data-until]').forEach(el => el.textContent = cd(+el.dataset.until));
+}, 1000);
 
 function renderBoard() {
   const p = cur(); if (!p) return;
@@ -166,7 +176,7 @@ function renderBoard() {
 }
 function card(t, active) {
   return `<div class="card ${active ? 'active' : ''}" style="--c:${color(t.status === 'reviewing' || t.status === 'review' ? t.reviewer : t.owner)}" onclick="openTask('${t.id}')">
-    <div class="k">${esc(t.key)} ${t.rounds ? `<span class="tag">退回 ${t.rounds}</span>` : ''} ${t.forced ? '<span class="tag warn">帶問題結案</span>' : ''} ${t.status === 'failed' ? '<span class="tag">失敗</span>' : ''}</div>
+    <div class="k">${esc(t.key)} <span class="rtag">R${t.round || 1}</span> ${t.originalOwner ? '<span class="tag warn">代班</span>' : ''} ${t.rounds ? `<span class="tag">退回 ${t.rounds}</span>` : ''} ${t.forced ? '<span class="tag warn">帶問題結案</span>' : ''} ${t.status === 'failed' ? '<span class="tag">失敗</span>' : ''}</div>
     <div class="t">${esc(t.title)}</div>
     <div class="who">${chip(t.owner)} → 審 ${chip(t.reviewer)}</div></div>`;
 }
@@ -177,7 +187,7 @@ function renderMatrix() {
     const own = p.tasks.filter(t => t.owner === id), rev = p.tasks.filter(t => t.reviewer === id);
     return `<div class="box" style="--c:${color(id)}"><b>${esc(name(id))}</b><div>負責 ${own.length} 項・完成 ${own.filter(t => t.status === 'done').length}</div><div>審查 ${rev.length} 項・退回別人 ${rev.reduce((a, t) => a + t.rounds, 0)} 次</div><small>${esc((p.agents[id] || {}).activity || '閒置')}</small></div>`;
   }).join('');
-  $('#matrix').innerHTML = `<div class="summary">${sum}</div>` + (p.tasks.length ? `<table class="mx"><thead><tr><th>#</th><th>任務</th><th>負責</th><th>審查</th><th>狀態</th><th>退回</th><th>用時</th></tr></thead><tbody>${p.tasks.map(t => `<tr onclick="openTask('${t.id}')"><td>${esc(t.key)}</td><td>${esc(t.title)}</td><td>${chip(t.owner)}</td><td>${chip(t.reviewer)}</td><td><span class="st ${t.status}">${TS[t.status]}</span></td><td>${t.rounds || ''}</td><td><small>${t.startedAt ? dur((t.doneAt || Date.now()) - t.startedAt) + (t.doneAt ? '' : '…') : ''}</small></td></tr>`).join('')}</tbody></table>` : '<div class="empty">尚未有任務</div>');
+  $('#matrix').innerHTML = `<div class="summary">${sum}</div>` + (p.tasks.length ? `<table class="mx"><thead><tr><th>#</th><th>輪</th><th>任務</th><th>負責</th><th>審查</th><th>狀態</th><th>退回</th><th>用時</th></tr></thead><tbody>${p.tasks.map(t => `<tr onclick="openTask('${t.id}')"><td>${esc(t.key)}</td><td>${t.round || 1}</td><td>${esc(t.title)}${t.why ? `<br><small>💪 ${esc(t.why)}</small>` : ''}</td><td>${chip(t.owner)}</td><td>${chip(t.reviewer)}</td><td><span class="st ${t.status}">${TS[t.status]}</span></td><td>${t.rounds || ''}</td><td><small>${t.startedAt ? dur((t.doneAt || Date.now()) - t.startedAt) + (t.doneAt ? '' : '…') : ''}</small></td></tr>`).join('')}</tbody></table>` : '<div class="empty">尚未有任務</div>');
 }
 
 let feedKey = '';
@@ -207,6 +217,7 @@ function renderTask(id) {
   const opts = sel => p.members.map(a => `<option value="${a}" ${a === sel ? 'selected' : ''}>${esc(name(a))}</option>`).join('');
   $('#taskBody').innerHTML = `<h3>[${esc(t.key)}] ${esc(t.title)} <span class="st ${t.status}">${TS[t.status]}</span></h3>
     <div class="who" style="display:flex;gap:6px;align-items:center;margin-bottom:8px;flex-wrap:wrap">負責 ${chip(t.owner)} 審查 ${chip(t.reviewer)} ${t.deps.length ? `<small>依賴：${esc(t.deps.join(', '))}</small>` : ''}</div>
+    <p><small>第 ${t.round || 1} 輪${t.why ? `・💪 ${esc(t.why)}` : ''}${t.originalOwner ? `・原本是 ${esc(name(t.originalOwner))} 的工作（額度用完代班）` : ''}</small></p>
     <div class="tdesc">${esc(t.desc)}</div>
     ${t.summary ? `<p><b>成果回報：</b>${esc(t.summary)}</p>` : ''}
     ${t.files && t.files.length ? `<p><small>檔案：${t.files.map(esc).join('、')}</small></p>` : ''}
@@ -259,6 +270,10 @@ async function checkAgent(id, btn) {
   if (a.type === 'openai') { if (!h.loggedIn) alert(`${name(id)} 連線失敗：\n\n${h.detail || ''}\n\n請檢查金鑰、網址與模型名稱。`); return; }
   if (!h.installed) alert(`${name(id)} 尚未安裝或找不到指令。\n\n安裝方式：\n${a.type === 'codex-cli' ? 'npm i -g @openai/codex' : 'npm i -g @anthropic-ai/claude-code'}\n\n若已安裝在別處，到設定填完整路徑。`);
   else if (!h.loggedIn) alert(`${name(id)} 已安裝但測試失敗（可能未登入）。\n\n${h.detail || ''}\n\n按「登入」完成登入後再測一次。`);
+}
+async function toggleQuota(id) {
+  if (quotaOf(id)) return papi('/api/agent/quota', { id, clear: true });
+  if (confirm(`把 ${name(id)} 標記為額度用完？他手上還沒開始的工作會分給其他人，${META.settings.roundGapHours || 5} 小時後自動回來。`)) papi('/api/agent/quota', { id });
 }
 async function loginAgent(id) {
   const r = await api(`/api/agent/${id}/login`, {});
@@ -323,21 +338,38 @@ function openNew() {
   $('#dlgNew').showModal();
 }
 $('#btnNew').onclick = openNew;
+// ---------- 資料夾 ----------
+let cmdDir = '';
+function setCmdDir(d) { cmdDir = d || ''; $('#cmdDirTxt').textContent = cmdDir ? cmdDir.split(/[\\/]/).filter(Boolean).pop() || cmdDir : '新資料夾'; $('#cmdDir').title = cmdDir || '指定工作資料夾（不指定 = 自動建立新資料夾）'; $('#cmdDir').classList.toggle('on', !!cmdDir); }
+$('#cmdDir').onclick = () => cmdDir ? (confirm(`目前指定：${cmdDir}\n\n按「確定」改選其他資料夾，按「取消」改回自動建立新資料夾。`) ? openBrowse(setCmdDir) : setCmdDir('')) : openBrowse(setCmdDir);
+let brPick = null;
+async function browseTo(pth) {
+  const r = await fetch('/api/browse?path=' + encodeURIComponent(pth || '')).then(x => x.json());
+  if (r.error) { $('#brHint').textContent = r.error; return; }
+  $('#brHint').textContent = r.path ? '點資料夾進入，確定後按「使用這個資料夾」。AI 會在這裡擁有完整讀寫權限。' : '選一個起點';
+  $('#brPath').value = r.path;
+  $('#brList').innerHTML = (r.parent !== null && r.path ? `<li data-p="${esc(r.parent)}">⬆️ 上一層</li>` : '') + r.dirs.map(d => `<li data-p="${esc(d.path)}">${d.name.match(/^[🕘🏠💽]/u) ? '' : '📁 '}${esc(d.name)}</li>`).join('') || '<li>（沒有子資料夾）</li>';
+  $('#brList').querySelectorAll('li[data-p]').forEach(li => li.onclick = () => browseTo(li.dataset.p));
+}
+function openBrowse(cb) { brPick = cb; $('#dlgBrowse').showModal(); browseTo(''); }
+$('#brGo').onclick = () => browseTo($('#brPath').value.trim());
+$('#brPath').onkeydown = e => { if (e.key === 'Enter') { e.preventDefault(); browseTo($('#brPath').value.trim()); } };
+$('#brOk').onclick = () => { const v = $('#brPath').value.trim(); if (!v) return alert('請先選一個資料夾'); $('#dlgBrowse').close(); brPick && brPick(v); };
 $('#cmdBar').onsubmit = async e => {
   e.preventDefault();
   const text = $('#cmdInput').value.trim(); if (!text) return;
   const btn = $('#cmdBar button'); btn.disabled = true;
-  const r = await api('/api/project/new', { title: text.split('\n')[0].slice(0, 24), brief: text });
+  const r = await api('/api/project/new', { title: text.split('\n')[0].slice(0, 24), brief: text, dir: cmdDir });
   btn.disabled = false;
   if (r.error) return alert(r.error);
-  $('#cmdInput').value = ''; selectProject(r.id); setTab('live');
+  $('#cmdInput').value = ''; setCmdDir(''); selectProject(r.id); setTab('live');
   if (innerWidth <= 760) go('live');
 };
 $('#dlgNew').addEventListener('close', async () => {
   if ($('#dlgNew').returnValue !== 'ok') return;
   const f = new FormData($('#newForm'));
   const membersPicked = [...document.querySelectorAll('#memberPick input:checked')].map(x => x.value);
-  const r = await api('/api/project/new', { title: f.get('title'), brief: f.get('brief'), lead: f.get('lead'), members: membersPicked });
+  const r = await api('/api/project/new', { title: f.get('title'), brief: f.get('brief'), lead: f.get('lead'), members: membersPicked, dir: f.get('dir') });
   if (r.error) return alert(r.error);
   $('#newForm').reset(); selectProject(r.id); setTab('live');
 });
@@ -359,11 +391,12 @@ function renderSetAgents() {
     <label><input type="checkbox" data-en="${id}" ${a.enabled ? 'checked' : ''}> <b>${esc(a.name)}</b> <small>${TYPE_TXT[a.type]}</small></label>
     ${a.type === 'openai' ? `<div class="aset"><small>${esc(a.model || '未選模型')}・${a.hasKey ? '金鑰 ✓' : '<span style="color:var(--bad)">未設定金鑰</span>'}</small><button type="button" class="ghost mini" onclick="openKey('${id}')">編輯</button></div>`
       : `<input type="text" data-cmd="${id}" value="${esc(a.cmd)}" title="指令或完整路徑（只能在主機上修改）">`}
+    <textarea data-desc="${id}" rows="2" placeholder="擅長什麼？例如：架構規劃、遊戲邏輯">${esc(a.desc || '')}</textarea>
   </div>`).join('');
 }
 $('#btnSettings').onclick = () => {
   const s = META.settings, f = $('#setForm');
-  f.mode.value = s.mode; f.maxReviewRounds.value = s.maxReviewRounds; f.timeoutMin.value = s.timeoutMin; f.maxTokens.value = s.maxTokens || 8192;
+  f.mode.value = s.mode; f.autonomy.value = s.autonomy || 'full'; f.roundGapHours.value = s.roundGapHours ?? 5; f.maxReviewRounds.value = s.maxReviewRounds; f.timeoutMin.value = s.timeoutMin; f.maxTokens.value = s.maxTokens || 8192;
   renderSetAgents();
   fetch('/api/auth').then(r => r.json()).then(a => {
     AUTH = a;
@@ -386,10 +419,11 @@ $('#dlgSet').addEventListener('close', () => {
   if ($('#dlgSet').returnValue !== 'ok') return;
   const f = $('#setForm'), agents = {};
   for (const id of Object.keys(META.settings.agents)) {
-    const en = f.querySelector(`[data-en="${id}"]`), cmd = f.querySelector(`[data-cmd="${id}"]`);
+    const en = f.querySelector(`[data-en="${id}"]`), cmd = f.querySelector(`[data-cmd="${id}"]`), desc = f.querySelector(`[data-desc="${id}"]`);
     agents[id] = { enabled: en ? en.checked : true }; if (cmd) agents[id].cmd = cmd.value.trim();
+    if (desc && desc.value.trim() !== (META.settings.agents[id].desc || '')) agents[id].desc = desc.value.trim();
   }
-  api('/api/settings', { mode: f.mode.value, maxReviewRounds: f.maxReviewRounds.value, timeoutMin: f.timeoutMin.value, maxTokens: f.maxTokens.value, agents });
+  api('/api/settings', { mode: f.mode.value, autonomy: f.autonomy.value, roundGapHours: f.roundGapHours.value, maxReviewRounds: f.maxReviewRounds.value, timeoutMin: f.timeoutMin.value, maxTokens: f.maxTokens.value, agents });
 });
 
 // ---------- Tabs ----------

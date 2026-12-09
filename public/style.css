@@ -237,3 +237,20 @@ body.loginpage{display:grid;place-items:center;padding:20px}
 @media (min-width:1101px){main.liveview{grid-template-columns:minmax(0,1fr) 360px}main.liveview .team{display:none}}
 @media (min-width:761px) and (max-width:1100px){main.liveview{grid-template-columns:minmax(0,1fr)}main.liveview .team{display:none}}
 @media (max-width:760px){.actions{gap:4px}.actions button{padding:5px 8px;font-size:12.5px}#btnNew{display:none}.brand small{display:none}}
+
+/* ---------- 輪次 / 額度 / 資料夾 ---------- */
+.pill.quota{background:#3d1e1e;color:#ff9b9b}
+.lcard.quota{opacity:.75;border-style:dashed}
+.why{color:var(--acc)}
+.strength{font-size:12px;color:var(--mute);background:var(--panel2);border-radius:8px;padding:6px 8px}
+.rtag{font-size:10.5px;padding:0 5px;border-radius:5px;background:#16364a;color:#7cc7ff}
+.livetip{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.livetip .dirtag{margin-left:auto;font-size:12px;background:var(--panel2);border-radius:6px;padding:2px 8px;max-width:50%;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.cdn{font-variant-numeric:tabular-nums;color:var(--txt)}
+.cmdbar .dirbtn{flex:none;max-width:180px;padding:0 12px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:500}
+.cmdbar .dirbtn.on{border-color:var(--acc);color:var(--acc)}
+.brlist{list-style:none;margin:10px 0;padding:0;max-height:50vh;overflow:auto;border:1px solid var(--line);border-radius:8px}
+.brlist li{padding:7px 10px;cursor:pointer;border-bottom:1px solid var(--line);font-size:13px}
+.brlist li:hover{background:var(--panel2)}
+.agentset textarea{grid-column:1/-1;margin:0;font-size:12.5px;resize:vertical}
+@media (max-width:760px){.cmdbar .dirbtn{max-width:90px;font-size:13px}}

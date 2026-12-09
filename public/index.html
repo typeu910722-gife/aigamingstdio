@@ -22,7 +22,7 @@
   </div>
 </header>
 
-<form class="cmdbar" id="cmdBar"><input id="cmdInput" placeholder="下指令給 AI 團隊，例如：做一個台南小吃主題的打地鼠遊戲" autocomplete="off" enterkeyhint="send"><button>開始</button></form>
+<form class="cmdbar" id="cmdBar"><button type="button" class="ghost dirbtn" id="cmdDir" title="指定工作資料夾">📁 <span id="cmdDirTxt">新資料夾</span></button><input id="cmdInput" placeholder="下指令給 AI 團隊，例如：做一個台南小吃主題的打地鼠遊戲" autocomplete="off" enterkeyhint="send"><button>開始</button></form>
 <div class="setupbar" id="setupBar" hidden></div>
 <nav class="projbar" id="projbar"></nav>
 
@@ -70,6 +70,9 @@
     <h3>交辦新任務</h3>
     <label>名稱<input name="title" required placeholder="例：台南小吃大亂鬥"></label>
     <label>需求說明<textarea name="brief" rows="7" required placeholder="要做什麼、給誰用、想要的功能與風格…&#10;寫越清楚，他們分工越準確。"></textarea></label>
+    <label>工作資料夾（留空 = 自動建立新資料夾）
+      <div class="inline"><input name="dir" id="newDir" placeholder="例：D:\projects\my-game"><button type="button" class="ghost" onclick="openBrowse(v => $('#newDir').value = v)">瀏覽…</button></div>
+    </label>
     <div class="lbl">這個專案的成員（每個專案會有自己的一組）</div>
     <div id="memberPick" class="memberpick"></div>
     <label>主持人（負責整合提案、律定分工）<select name="lead" id="leadSel"></select></label>
@@ -85,10 +88,14 @@
     <label>執行模式
       <select name="mode"><option value="real">正式：呼叫真正的 AI</option><option value="sim">模擬：不耗額度，只看流程</option></select>
     </label>
-    <div class="lbl">AI 成員</div>
+    <label>權限
+      <select name="autonomy"><option value="full">完全自主：最高權限，自己裝套件、跑指令，不會停下來問</option><option value="safe">安全模式：只能改專案資料夾，Codex 在沙盒裡</option></select>
+    </label>
+    <div class="lbl">AI 成員與專長（主持人會依專長分工，可以自己改）</div>
     <div id="setAgents"></div>
     <button type="button" class="ghost" id="btnAddAgent">＋ 新增 AI（OpenAI 相容 API）</button>
     <div class="row3">
+      <label>每輪之間休息（小時，0=不休息）<input name="roundGapHours" type="number" min="0" max="48" step="0.5"></label>
       <label>審查退回上限<input name="maxReviewRounds" type="number" min="0" max="5"></label>
       <label>單步逾時（分鐘）<input name="timeoutMin" type="number" min="1"></label>
       <label>API 最大輸出 token<input name="maxTokens" type="number" min="1024" step="1024"></label>
@@ -116,6 +123,15 @@
     <p class="hint" id="keyHint"></p>
     <div class="row"><button type="button" class="ghost danger" id="btnRemoveAgent" hidden>移除</button><span style="flex:1"></span><button value="cancel" class="ghost" formnovalidate>取消</button><button value="ok">儲存</button></div>
   </form>
+</dialog>
+
+<!-- 資料夾瀏覽 -->
+<dialog id="dlgBrowse">
+  <h3>選擇工作資料夾</h3>
+  <div class="inline"><input id="brPath" placeholder="輸入或選擇路徑"><button type="button" class="ghost" id="brGo">前往</button></div>
+  <ul id="brList" class="brlist"></ul>
+  <p class="hint" id="brHint"></p>
+  <div class="row"><button type="button" class="ghost" onclick="$('#dlgBrowse').close()">取消</button><button type="button" id="brOk">使用這個資料夾</button></div>
 </dialog>
 
 <!-- 任務詳情 -->
