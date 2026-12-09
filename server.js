@@ -60,6 +60,8 @@ try {
   state.order = (s.order || Object.keys(state.projects)).filter(id => state.projects[id]);
   if (s.project && !state.projects[s.project.id]) { state.projects[s.project.id] = s.project; state.order.push(s.project.id); } // 舊版單一專案
 } catch {}
+// .env 裡的 NVIDIA_API_KEY 優先（貼一次就好）
+if (process.env.NVIDIA_API_KEY && state.settings.agents.nvidia) state.settings.agents.nvidia.apiKey = process.env.NVIDIA_API_KEY.trim();
 // 重啟時把進行中的工作重設回可續跑狀態
 for (const p of Object.values(state.projects)) {
   p.members = p.members || Object.keys(p.agents || {});
@@ -131,7 +133,9 @@ function agentReady(id) {
   const a = agentCfg(id);
   if (!a || !a.enabled) return false;
   if (state.settings.mode === 'sim') return true;
-  return a.type !== 'openai' || !!(a.apiKey && a.baseUrl && a.model);
+  if (a.type === 'openai') return !!(a.apiKey && a.baseUrl && a.model);
+  const h = state.agentHealth[id] || {};
+  return h.installed !== false && h.loggedIn !== false; // 確定沒裝或沒登入的就不加入
 }
 const readyAgents = () => Object.keys(state.settings.agents).filter(agentReady);
 const members = p => p.members.filter(id => agentCfg(id));
@@ -177,6 +181,22 @@ const stripThink = t => String(t || '').replace(/<think>[\s\S]*?<\/think>/gi, ''
 // ======================================================================
 // 執行成員
 // ======================================================================
+const LIVE_MAX = 8000;
+function describeTool(name, inp, dir = '') {
+  const base = dir.replace(/\\/g, '/') + '/';
+  const f = x => { const v = String(x || '').replace(/\\/g, '/'); return v.startsWith(base) ? v.slice(base.length) : v.split('/').slice(-2).join('/'); };
+  switch (name) {
+    case 'Read': return `📖 讀取 ${f(inp.file_path)}`;
+    case 'Write': return `📝 建立 ${f(inp.file_path)}`;
+    case 'Edit': case 'MultiEdit': return `✏️ 修改 ${f(inp.file_path)}`;
+    case 'Bash': return `⚡ 執行 ${String(inp.command || '').slice(0, 120)}`;
+    case 'Glob': return `🔍 找檔案 ${inp.pattern || ''}`;
+    case 'Grep': return `🔍 搜尋「${String(inp.pattern || '').slice(0, 60)}」`;
+    case 'TodoWrite': return `📋 更新待辦：${(inp.todos || []).map(t => (t.status === 'completed' ? '✔' : t.status === 'in_progress' ? '▶' : '○') + t.content).join('　').slice(0, 200)}`;
+    case 'WebFetch': case 'WebSearch': return `🌐 查資料 ${inp.url || inp.query || ''}`;
+    default: return `🔧 ${name}`;
+  }
+}
 const running = new Map(); // `${pid}:${agentId}` -> child process 或 API handle
 function killTree(c) {
   try {
@@ -206,19 +226,41 @@ function runCliAgent(p, id, prompt) {
       outFile = path.join(os.tmpdir(), `codex-last-${uid()}.txt`);
       args = ['exec', '-s', 'workspace-write', '--skip-git-repo-check', '-o', outFile, '-'];
     } else {
-      args = ['-p', '--permission-mode', 'bypassPermissions', '--output-format', 'text'];
+      // stream-json：每一步（思考、讀檔、改檔、跑指令）都即時吐出來，畫面才看得到進度
+      args = ['-p', '--permission-mode', 'bypassPermissions', '--output-format', 'stream-json', '--verbose'];
     }
     const child = spawn(cfg.cmd, args, { cwd: p.dir, shell: IS_WIN, env: process.env, windowsHide: true });
     running.set(key, child);
     let out = '', err = '', live = '';
-    const onData = d => { live = (live + d.toString()).slice(-3000); sendLive(p.id, id, live); };
-    child.stdout.on('data', d => { out += d; onData(d); });
+    const push = t => { live = (live + t).slice(-LIVE_MAX); sendLive(p.id, id, live); };
+    const onData = d => push(d.toString());
+    const isClaude = cfg.type === 'claude-cli';
+    let lineBuf = '', claudeText = '', claudeResult = null;
+    const onClaude = d => {
+      lineBuf += d.toString();
+      let i;
+      while ((i = lineBuf.indexOf('\n')) >= 0) {
+        const line = lineBuf.slice(0, i).trim(); lineBuf = lineBuf.slice(i + 1);
+        if (!line) continue;
+        let ev; try { ev = JSON.parse(line); } catch { push(line + '\n'); continue; }
+        if (ev.type === 'assistant' && ev.message && Array.isArray(ev.message.content)) {
+          for (const c of ev.message.content) {
+            if (c.type === 'text' && c.text) { claudeText += c.text + '\n'; push(c.text + '\n'); }
+            else if (c.type === 'tool_use') push(describeTool(c.name, c.input || {}, p.dir) + '\n');
+          }
+        } else if (ev.type === 'result') {
+          claudeResult = typeof ev.result === 'string' ? ev.result : null;
+          if (ev.is_error) push('⚠️ ' + (ev.result || ev.subtype || '錯誤') + '\n');
+        }
+      }
+    };
+    child.stdout.on('data', d => { if (isClaude) onClaude(d); else { out += d; onData(d); } });
     child.stderr.on('data', d => { err += d; onData(d); });
     const timer = setTimeout(() => { child.timedOut = true; killTree(child); }, state.settings.timeoutMin * 60000);
     child.on('error', e => { clearTimeout(timer); running.delete(key); reject(new Error(`無法啟動 ${cfg.cmd}：${e.message}`)); });
     child.on('close', code => {
       clearTimeout(timer); running.delete(key);
-      let result = out;
+      let result = isClaude ? (claudeResult != null ? claudeResult : claudeText) : out;
       if (outFile) { try { result = fs.readFileSync(outFile, 'utf8') || out; fs.unlinkSync(outFile); } catch {} }
       if (child.killedByUser) return reject(new Error('已停止'));
       if (child.timedOut) return reject(new Error(`${cfg.name} 超過 ${state.settings.timeoutMin} 分鐘逾時`));
@@ -296,7 +338,7 @@ function snapshot(dir) {
   return `## 專案目前檔案（完整內容）\n${parts.join('\n\n')}${skipped.length ? `\n\n## 未附內容的檔案\n- ${skipped.join('\n- ')}` : ''}`;
 }
 function apiSystem(canWrite, canRead) {
-  return `你是多 AI 協作遊戲工作室的成員。你不能直接操作電腦，由工作室程式代你讀寫專案檔案，所以必須嚴格使用以下格式。
+  return `你是多 AI 協作工作室的成員。你不能直接操作電腦，由工作室程式代你讀寫專案檔案，所以必須嚴格使用以下格式。
 ${canRead ? `
 【讀取檔案】單獨一行寫：<<<READ 路徑>>>
 工作室會在下一則訊息回覆內容，你再繼續。訊息中已附上完整內容的檔案不用再讀。` : ''}
@@ -389,8 +431,19 @@ async function runApiAgent(p, id, prompt, kind) {
   const handle = { isApi: true, kill: () => ctrl.abort() };
   running.set(key, handle);
   const timer = setTimeout(() => { handle.timedOut = true; ctrl.abort(); }, state.settings.timeoutMin * 60000);
-  let live = '';
-  const onDelta = s => { live = (live + s).slice(-3000); sendLive(p.id, id, live); };
+  // 即時畫面：把大段程式碼換成「正在寫 xxx（已 N 行）」，看得懂進度
+  let shown = '', cur = '';
+  const lines = t => t.split('\n').length;
+  const pretty = t => t
+    .replace(/<<<FILE\s+([^\n]+)\n([\s\S]*?)>>>END/g, (m, fp, c) => `📝 寫好 ${fp.trim()}（${lines(c)} 行）`)
+    .replace(/<<<EDIT\s+([^\n]+)\n([\s\S]*?)>>>END/g, (m, fp, c) => `✏️ 改好 ${fp.trim()}（${(c.match(/<<<<<<< SEARCH/g) || []).length} 處）`)
+    .replace(/<<<FILE\s+([^\n]+)\n([\s\S]*)$/, (m, fp, c) => `📝 正在寫 ${fp.trim()}…（已 ${lines(c)} 行）`)
+    .replace(/<<<EDIT\s+([^\n]+)\n([\s\S]*)$/, (m, fp) => `✏️ 正在改 ${fp.trim()}…`)
+    .replace(/<<<READ\s+([^>\n]+?)\s*>>>/g, (m, fp) => `📖 讀取 ${fp}`)
+    .replace(/```json[\s\S]*?```/g, '').replace(/<\/?think>/g, '');
+  const show = () => sendLive(p.id, id, (shown + pretty(cur)).slice(-LIVE_MAX));
+  const onDelta = s => { cur += s; show(); };
+  const endStep = extra => { shown += pretty(cur) + (extra ? '\n' + extra : '') + '\n'; cur = ''; show(); };
   const canWrite = kind === 'execute';
   const canRead = kind === 'execute' || kind === 'review';
   try {
@@ -412,7 +465,7 @@ async function runApiAgent(p, id, prompt, kind) {
         catch (e) { feedback.push(`✗ ${op.path} 寫入失敗：${e.message}`); }
       }
       if (canRead) for (const r of ops.reads.slice(0, 6)) feedback.push(readForModel(p.dir, r));
-      if (feedback.length) onDelta('\n' + feedback.filter(f => f.startsWith('✓') || f.startsWith('✗')).join('\n') + '\n');
+      endStep(feedback.filter(f => f.startsWith('✓') || f.startsWith('✗')).join('\n'));
       const failed = feedback.some(f => f.startsWith('✗'));
       unresolved = feedback.filter(f => f.startsWith('✗'));
       const needJSON = !extractJSON(stripOps(out));
@@ -438,6 +491,9 @@ async function runApiAgent(p, id, prompt, kind) {
 // ---------------- 模擬模式 ----------------
 function simAgent(p, id, kind) {
   const wait = 1500 + Math.random() * 3000;
+  const demo = { propose: ['💭 讀指令、拆解需求…', '💭 想想自己適合做哪些部分', '📋 整理提案'], merge: ['💭 比較三份提案', '📋 排依賴順序、指定審查人'], confirm: ['🔍 檢查分工是否合理'],
+    execute: ['📖 讀取 index.html', '💭 規劃要改的地方', '✏️ 修改 index.html', '⚡ 執行 檢查語法'], review: ['📖 讀取 index.html', '🔍 對照完成標準', '🔍 找 bug'] }[kind] || [];
+  demo.forEach((line, i) => setTimeout(() => { if (!p.stopped) sendLive(p.id, id, demo.slice(0, i + 1).join('\n')); }, (wait / (demo.length + 1)) * (i + 1)));
   return new Promise(res => setTimeout(() => {
     if (p.stopped) return res('');
     const ids = members(p);
@@ -480,13 +536,13 @@ function planText(p) {
   return p.tasks.map(t => `- [${t.key}] ${t.title}｜負責:${t.owner}｜審查:${t.reviewer}｜狀態:${t.status}${t.deps.length ? '｜依賴:' + t.deps.join(',') : ''}\n  ${t.desc}`).join('\n');
 }
 function header(p, id) {
-  return `你是「${agentName(id)}」(id: ${id})，是 AI 遊戲工作室的成員。團隊成員與能力：\n${teamText(p)}\n\n## 遊戲需求\n標題：${p.title}\n${p.brief}\n${bossNotes(p)}\n## 共同規則\n- 所有人共用同一個專案資料夾作為專案根目錄。\n- 產出必須是可直接用瀏覽器開啟的網頁遊戲，入口檔為 index.html（純 HTML/CSS/JS，不需建置）。\n- 回覆一律使用繁體中文。\n`;
+  return `你是「${agentName(id)}」(id: ${id})，是 AI 協作工作室的成員。三位以上的 AI 一起討論、分工、互相審查監督。團隊成員與能力：\n${teamText(p)}\n\n## 老闆交辦的指令\n標題：${p.title}\n${p.brief}\n${bossNotes(p)}\n## 共同規則\n- 所有人共用同一個專案資料夾作為專案根目錄。\n- 依指令決定產出形式：網頁、遊戲或工具就做成可直接用瀏覽器開啟的 index.html（純 HTML/CSS/JS，不需建置）；文件、企劃、程式等就寫成對應的檔案（例如 .md）。\n- 討論時要互相挑戰、補充彼此的盲點，不要只附和。\n- 回覆一律使用繁體中文。\n`;
 }
 const idList = p => members(p).join('|');
 const P = {
   propose: (p, id) => `${header(p, id)}\n## 現在階段：提案\n請分析需求，提出你建議的開發任務拆分（5~10 個任務，每個任務能在一次工作內完成），並說明你自己適合負責哪些。這階段不要寫任何檔案。\n最後務必輸出一個 JSON 區塊：\n\`\`\`json\n{"analysis":"一段需求分析","tasks":[{"title":"任務名","desc":"具體要做什麼、完成標準","suggestedOwner":"${idList(p)}"}]}\n\`\`\``,
-  merge: (p, id, proposals) => `${header(p, id)}\n## 現在階段：律定分工（你是主持人）\n以下是各成員的提案：\n${proposals}\n\n請整合成最終任務清單：\n- 依每位成員的能力平衡分配（不能執行指令的成員，不要派需要跑指令或大範圍重構的工作）。\n- 每個任務指定一位審查人（reviewer），必須和負責人不同，盡量平均分配審查量。\n- 設定依賴順序；最後一個任務必須是「整合測試與修正」。\n- 不要寫任何檔案。\n最後務必輸出：\n\`\`\`json\n{"rationale":"分工理由","tasks":[{"key":"T1","title":"","desc":"具體內容與完成標準","owner":"${idList(p)}","reviewer":"${idList(p)}","deps":["T?"]}]}\n\`\`\``,
-  confirm: (p, id) => `${header(p, id)}\n## 現在階段：確認分工\n主持人提出的分工如下：\n${planText(p)}\n\n請檢查分工是否合理（工作量、順序、誰適合做什麼、審查安排）。不要寫任何檔案。最後輸出：\n\`\`\`json\n{"agree":true,"comments":"意見；若不同意請具體寫要怎麼改"}\n\`\`\``,
+  merge: (p, id, proposals) => `${header(p, id)}\n## 現在階段：律定分工（你是主持人）\n以下是各成員的提案：\n${proposals}\n\n請整合成最終任務清單：\n- 依每位成員的能力平衡分配（不能執行指令的成員，不要派需要跑指令或大範圍重構的工作）。\n- 每個任務指定一位審查人（reviewer），必須和負責人不同，盡量平均分配審查量。\n- 設定依賴順序；最後一個任務必須是「整合檢查與修正」。\n- 不要寫任何檔案。\n最後務必輸出：\n\`\`\`json\n{"rationale":"分工理由","tasks":[{"key":"T1","title":"","desc":"具體內容與完成標準","owner":"${idList(p)}","reviewer":"${idList(p)}","deps":["T?"]}]}\n\`\`\``,
+  confirm: (p, id) => `${header(p, id)}\n## 現在階段：確認分工\n主持人提出的分工如下：\n${planText(p)}\n\n請認真檢查分工是否合理（工作量、順序、誰適合做什麼、審查安排、有沒有漏掉的需求），有問題就直接提出。不要寫任何檔案。最後輸出：\n\`\`\`json\n{"agree":true,"comments":"意見；若不同意請具體寫要怎麼改"}\n\`\`\``,
   revise: (p, id, comments) => `${header(p, id)}\n## 現在階段：修訂分工\n目前分工：\n${planText(p)}\n\n其他成員的意見：\n${comments}\n\n請參考意見修訂（可不全盤接受，但要說明）。不要寫任何檔案。最後輸出與之前相同格式：\n\`\`\`json\n{"rationale":"","tasks":[{"key":"T1","title":"","desc":"","owner":"","reviewer":"","deps":[]}]}\n\`\`\``,
   execute: (p, id, t) => `${header(p, id)}\n## 全部分工\n${planText(p)}\n\n## 你現在的任務 [${t.key}] ${t.title}\n${t.desc}\n${t.lastReview ? `\n### 上次審查被退回，請修正：\n${t.lastReview}\n` : ''}\n請直接實作（建立/修改檔案）。先看既有檔案，避免覆蓋別人的成果；需要動到別人負責的部分時只做最小修改。完成後最後輸出：\n\`\`\`json\n{"summary":"做了什麼","files":["改動的檔案"]}\n\`\`\``,
   review: (p, id, t) => `${header(p, id)}\n## 全部分工\n${planText(p)}\n\n## 你要審查 ${agentName(t.owner)} 完成的任務 [${t.key}] ${t.title}\n任務內容：${t.desc}\n對方回報：${t.summary || '(無)'}\n改動檔案：${(t.files || []).join(', ') || '(未列)'}\n\n請實際讀檔檢查：是否達成完成標準、有無明顯 bug、是否破壞其他功能。不要修改檔案。小瑕疵可通過並寫建議；只有確實未完成或有會讓遊戲壞掉的問題才退回。最後輸出：\n\`\`\`json\n{"pass":true,"comment":"審查意見","issues":["具體問題"]}\n\`\`\``,
@@ -496,14 +552,14 @@ const P = {
 // 流程（每個專案各自獨立）
 // ======================================================================
 async function call(p, id, kind, prompt, label) {
-  setAgent(p, id, { status: kind === 'review' ? 'reviewing' : kind === 'execute' ? 'working' : 'thinking', activity: label, since: now() });
+  sendLive(p.id, id, '');
+  setAgent(p, id, { status: kind === 'review' ? 'reviewing' : kind === 'execute' ? 'working' : 'thinking', activity: label, since: now(), lastActivity: label });
   try {
     const out = await runAgent(p, id, prompt, kind);
     if (!isAlive(p)) throw new Error('已停止');
     return out;
   } finally {
-    if (state.projects[p.id] === p) setAgent(p, id, { status: 'idle', activity: '', taskId: null, since: now() });
-    sendLive(p.id, id, '');
+    if (state.projects[p.id] === p) setAgent(p, id, { status: 'idle', activity: '', taskId: null, since: now(), doneAt: now() });
   }
 }
 const waitWhilePaused = async p => { while (p.paused && isAlive(p)) await sleep(800); };
@@ -642,7 +698,7 @@ async function runProject(p) {
     await Promise.all(members(p).map(id => worker(p, id)));
     if (!alive()) return;
     p.phase = 'done'; p.finishedAt = now();
-    addMsg(p, 'system', 'system', '🎉 專案完成', '全部任務完成，可在「遊戲預覽」試玩。');
+    addMsg(p, 'system', 'system', '🎉 專案完成', '全部任務完成，可在「預覽」或「檔案」查看成果。');
   } catch (e) {
     if (!alive()) return;
     p.phase = 'error'; addMsg(p, 'system', 'error', '流程中斷', e.message);
@@ -857,6 +913,7 @@ const server = http.createServer(async (req, res) => {
       res.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
       res.write(`event: meta\ndata: ${JSON.stringify(meta())}\n\n`);
       for (const id of state.order) if (state.projects[id]) res.write(`event: project\ndata: ${JSON.stringify(state.projects[id])}\n\n`);
+      for (const v of liveBuf.values()) if (v.text) res.write(`event: live\ndata: ${JSON.stringify(v)}\n\n`);
       clients.add(res); const ka = setInterval(() => res.write(': ka\n\n'), 20000);
       req.on('close', () => { clients.delete(res); clearInterval(ka); });
       return;

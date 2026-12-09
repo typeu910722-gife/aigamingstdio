@@ -22,6 +22,8 @@
   </div>
 </header>
 
+<form class="cmdbar" id="cmdBar"><input id="cmdInput" placeholder="下指令給 AI 團隊，例如：做一個台南小吃主題的打地鼠遊戲" autocomplete="off" enterkeyhint="send"><button>開始</button></form>
+<div class="setupbar" id="setupBar" hidden></div>
 <nav class="projbar" id="projbar"></nav>
 
 <main id="main">
@@ -32,12 +34,14 @@
 
   <section class="col center" data-pane="board">
     <nav class="tabs" id="centerTabs">
-      <button data-tab="board" class="on">看板</button>
+      <button data-tab="live" class="on">即時</button>
+      <button data-tab="board">看板</button>
       <button data-tab="matrix">分工表</button>
-      <button data-tab="preview">遊戲預覽</button>
+      <button data-tab="preview">預覽</button>
       <button data-tab="files">檔案</button>
     </nav>
-    <div class="tabbody" id="tab-board"><div class="kanban" id="kanban"></div></div>
+    <div class="tabbody" id="tab-live"><div class="livegrid" id="liveGrid"></div></div>
+    <div class="tabbody" id="tab-board" hidden><div class="kanban" id="kanban"></div></div>
     <div class="tabbody" id="tab-matrix" hidden><div id="matrix"></div></div>
     <div class="tabbody" id="tab-preview" hidden>
       <div class="pvbar"><button id="pvReload" class="ghost">↻ 重新載入</button><a id="pvOpen" target="_blank" class="ghost btnlike">新分頁開啟 ↗</a></div>
@@ -54,17 +58,18 @@
 </main>
 
 <nav class="mobnav" id="mobnav">
-  <button data-go="team" class="on">團隊</button>
+  <button data-go="live" class="on">即時</button>
   <button data-go="board">看板</button>
   <button data-go="chat">討論</button>
+  <button data-go="team">團隊</button>
 </nav>
 
 <!-- 新專案 -->
 <dialog id="dlgNew">
   <form method="dialog" id="newForm">
-    <h3>交辦新遊戲</h3>
-    <label>遊戲名稱<input name="title" required placeholder="例：台南小吃大亂鬥"></label>
-    <label>需求說明<textarea name="brief" rows="7" required placeholder="玩法、操作、風格、目標平台（手機/電腦）、想要的功能…&#10;寫越清楚，他們分工越準確。"></textarea></label>
+    <h3>交辦新任務</h3>
+    <label>名稱<input name="title" required placeholder="例：台南小吃大亂鬥"></label>
+    <label>需求說明<textarea name="brief" rows="7" required placeholder="要做什麼、給誰用、想要的功能與風格…&#10;寫越清楚，他們分工越準確。"></textarea></label>
     <div class="lbl">這個專案的成員（每個專案會有自己的一組）</div>
     <div id="memberPick" class="memberpick"></div>
     <label>主持人（負責整合提案、律定分工）<select name="lead" id="leadSel"></select></label>

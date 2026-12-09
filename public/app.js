@@ -3,7 +3,7 @@ const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': 
 const api = (p, body) => fetch(p, body ? { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body) } : {}).then(r => { if (r.status === 401 && p !== '/api/password') { location.href = '/login.html'; return new Promise(() => {}); } return r.json(); });
 
 // META：設定、成員健康狀態、專案清單摘要；PROJ：各專案完整資料
-let META = null, PROJ = {}, live = {}, curTab = 'board', openTaskId = null;
+let META = null, PROJ = {}, live = {}, curTab = 'live', openTaskId = null;
 let curPid = localStorage.getItem('curPid') || null;
 const cur = () => (curPid && PROJ[curPid]) || null;
 const papi = (p, body = {}) => api(p, { ...body, pid: curPid });
@@ -32,7 +32,12 @@ function connect() {
   es.addEventListener('live', e => {
     const d = JSON.parse(e.data); live[d.pid + ':' + d.id] = d.text;
     if (d.pid !== curPid) return;
-    const el = document.querySelector(`#live-${d.id}`); if (el) { el.textContent = d.text || '（等待輸出…）'; el.scrollTop = el.scrollHeight; }
+    for (const el of [document.querySelector(`#live-${d.id}`), document.querySelector(`#lv-${d.id}`)]) {
+      if (!el) continue;
+      const stick = el.scrollHeight - el.scrollTop - el.clientHeight < 60;
+      el.textContent = d.text || '（等待輸出…）';
+      if (stick) el.scrollTop = el.scrollHeight;
+    }
   });
   es.onerror = () => { es.close(); fetch('/api/auth').then(r => r.json()).then(a => { if (!a.authed) location.href = '/login.html'; else setTimeout(connect, 2000); }).catch(() => setTimeout(connect, 3000)); };
 }
@@ -60,9 +65,9 @@ function render() {
   $('#btnPause').hidden = !running; $('#btnPause').textContent = p && p.paused ? '繼續' : '暫停';
   $('#btnStop').hidden = !running;
   $('#btnResume').hidden = !(p && !running && ['stopped', 'error'].includes(p.phase));
-  renderAgents(); renderBoard(); renderMatrix(); renderFeed();
+  renderSetup(); renderAgents(); renderLive(); renderBoard(); renderMatrix(); renderFeed();
   if (openTaskId) renderTask(openTaskId);
-  if (!p) $('#kanban').innerHTML = `<div class="welcome"><h1>把一個遊戲交給 AI 團隊</h1><p>每開一個專案，就會建立一組自己的成員（Claude Code、Codex、NVIDIA…）。他們先各自提案、討論並律定分工，接著同時開工，每項任務完成後由另一位交叉審查。<br>先在左邊確認成員都已「登入」或設定好金鑰，再按右上「＋ 新專案」。多個專案可以同時進行。</p><button onclick="openNew()">＋ 新專案</button></div>`;
+  if (!p) $('#kanban').innerHTML = `<div class="welcome"><h1>在上面輸入指令就開始</h1><p>Claude Code、Codex、NVIDIA 會同時思考、各自提案，接著討論出分工，一起動手做，每一項成果都由另一位 AI 審查，不過關就退回重做。<br>右邊「討論紀錄」可以看到他們的對話；做到一半想改方向，直接在討論框下指示。每下一個新指令就是一個新專案，可以同時進行。</p></div>`;
 }
 
 function renderProjbar() {
@@ -118,6 +123,37 @@ function renderAgents() {
   }).join('');
 }
 const icon = s => ({ todo: '○', doing: '◐', review: '◑', reviewing: '◑', rework: '↩', done: '✔', failed: '✖' }[s] || '○');
+
+// ---------- 即時畫面：三個 AI 並排，顯示正在做什麼 ----------
+const STATUS_ICON = { idle: '💤', thinking: '💭', working: '🛠️', reviewing: '🔍' };
+function renderLive() {
+  const g = $('#liveGrid'), p = cur();
+  if (!p) { g.innerHTML = `<div class="welcome"><h1>在上面輸入指令就開始</h1><p>Claude Code、Codex、NVIDIA 會同時思考、各自提案，討論出分工後一起動手，每一項成果都由另一位審查，不過關就退回重做。<br>這個畫面會即時顯示他們每個人正在想什麼、讀哪個檔、改哪個檔。</p></div>`; return; }
+  // 記住每格的捲動位置，重畫後還原
+  const scroll = {};
+  g.querySelectorAll('pre[id^="lv-"]').forEach(el => scroll[el.id] = { top: el.scrollTop, stick: el.scrollHeight - el.scrollTop - el.clientHeight < 60 });
+  const phaseTip = { proposing: '三位同時分析指令、各自提案', negotiating: '主持人整合提案，其他人檢查分工', executing: '同時動手，完成的互相審查', done: '全部完成', stopped: '已停止', error: '流程出錯' }[p.phase] || '';
+  const ids = p.members.filter(id => META.settings.agents[id]);
+  g.style.setProperty('--n', Math.min(ids.length, 3));
+  g.innerHTML = `<div class="livetip">${phaseTip ? `<b>${esc(PHASE_TXT[p.phase] || '')}</b>　${esc(phaseTip)}` : ''}</div>` + ids.map(id => {
+    const a = META.settings.agents[id], st = p.agents[id] || { status: 'idle' };
+    const busy = st.status && st.status !== 'idle';
+    const mine = p.tasks.filter(t => t.owner === id), done = mine.filter(t => t.status === 'done').length;
+    const pend = p.tasks.filter(t => t.reviewer === id && (t.status === 'review' || t.status === 'reviewing')).length;
+    const task = st.taskId && p.tasks.find(t => t.id === st.taskId);
+    return `<div class="lcard ${busy ? 'busy ' + st.status : ''}" style="--c:${a.color}">
+      <div class="lh"><div class="av ${busy ? 'busy' : ''}">${esc(a.name[0])}</div>
+        <div class="ln"><b>${esc(a.name)}</b><small>${a.type === 'openai' ? esc(a.model || '') : TYPE_TXT[a.type]}</small></div>
+        <span class="pill ${st.status || 'idle'}">${STATUS_ICON[st.status || 'idle']} ${STATUS[st.status || 'idle']}</span></div>
+      <div class="lact">${busy ? `${esc(st.activity)}<span class="tick" data-since="${st.since}">${dur(Date.now() - st.since)}</span>` : `<span class="el">${st.lastActivity ? '剛完成：' + esc(st.lastActivity) : '等待工作'}</span>`}</div>
+      ${task ? `<div class="ltask" onclick="openTask('${task.id}')">[${esc(task.key)}] ${esc(task.desc).slice(0, 120)}</div>` : ''}
+      <div class="lstat"><span>負責 <b>${done}/${mine.length}</b></span><span>待我審 <b>${pend}</b></span><div class="bar"><i style="width:${mine.length ? done / mine.length * 100 : 0}%;background:${a.color}"></i></div></div>
+      <pre id="lv-${id}" class="lout">${esc(live[curPid + ':' + id] || (busy ? '（等待輸出…）' : '（目前沒有輸出）'))}</pre>
+    </div>`;
+  }).join('');
+  g.querySelectorAll('pre[id^="lv-"]').forEach(el => { const s0 = scroll[el.id]; el.scrollTop = !s0 || s0.stick ? el.scrollHeight : s0.top; });
+}
+setInterval(() => document.querySelectorAll('.tick[data-since]').forEach(el => el.textContent = dur(Date.now() - +el.dataset.since)), 1000);
 
 function renderBoard() {
   const p = cur(); if (!p) return;
@@ -185,6 +221,32 @@ function renderTask(id) {
 async function reassign(id) { await papi('/api/task', { id, owner: $('#reassign').value, reviewer: $('#rereview').value }); }
 async function redoTask(id) { await papi('/api/task', { id, action: 'redo', note: $('#redoNote').value }); $('#dlgTask').close(); }
 $('#dlgTask').addEventListener('close', () => { openTaskId = null; $('#taskBody').dataset.id = ''; });
+
+// ---------- 首次設定提示 ----------
+const autoChecked = new Set();
+function renderSetup() {
+  const bar = $('#setupBar');
+  if (META.settings.mode === 'sim') { bar.hidden = true; return; }
+  const items = [];
+  for (const [id, a] of Object.entries(META.settings.agents)) {
+    if (!a.enabled) continue;
+    const h = META.agentHealth[id] || {};
+    if (a.type === 'openai') {
+      if (!a.hasKey) items.push(`<span class="si" style="--c:${a.color}"><b>${esc(a.name)}</b> 還沒有金鑰 <button class="mini" onclick="openKey('${id}')">貼上金鑰</button></span>`);
+      else if (h.loggedIn === false) items.push(`<span class="si bad" style="--c:${a.color}"><b>${esc(a.name)}</b> 連線失敗 <button class="mini ghost" onclick="openKey('${id}')">檢查設定</button></span>`);
+      else if (h.loggedIn == null && !autoChecked.has(id)) { autoChecked.add(id); api(`/api/agent/${id}/check`, { deep: true }); }
+    } else {
+      if (h.installed === false) items.push(`<span class="si bad" style="--c:${a.color}"><b>${esc(a.name)}</b> 尚未安裝：關掉後重新雙擊「一鍵啟動.bat」</span>`);
+      else if (h.installed && h.loggedIn === false) items.push(`<span class="si" style="--c:${a.color}"><b>${esc(a.name)}</b> 還沒登入 <button class="mini" onclick="loginAgent('${id}')">登入</button> <button class="mini ghost" onclick="checkAgent('${id}', this)">我登入好了</button></span>`);
+      else if (h.installed && h.loggedIn == null) {
+        items.push(`<span class="si" style="--c:${a.color}"><b>${esc(a.name)}</b> 檢查登入中…</span>`);
+        if (!autoChecked.has(id)) { autoChecked.add(id); api(`/api/agent/${id}/check`, { deep: true }); }
+      }
+    }
+  }
+  bar.innerHTML = items.length ? `<span class="st0">開始前：</span>${items.join('')}<small>（沒設定好的 AI 不會加入，其他照常工作）</small>` : '';
+  bar.hidden = !items.length;
+}
 
 // ---------- 成員：登入 / 測試 / 金鑰 ----------
 async function checkAgent(id, btn) {
@@ -261,13 +323,23 @@ function openNew() {
   $('#dlgNew').showModal();
 }
 $('#btnNew').onclick = openNew;
+$('#cmdBar').onsubmit = async e => {
+  e.preventDefault();
+  const text = $('#cmdInput').value.trim(); if (!text) return;
+  const btn = $('#cmdBar button'); btn.disabled = true;
+  const r = await api('/api/project/new', { title: text.split('\n')[0].slice(0, 24), brief: text });
+  btn.disabled = false;
+  if (r.error) return alert(r.error);
+  $('#cmdInput').value = ''; selectProject(r.id); setTab('live');
+  if (innerWidth <= 760) go('live');
+};
 $('#dlgNew').addEventListener('close', async () => {
   if ($('#dlgNew').returnValue !== 'ok') return;
   const f = new FormData($('#newForm'));
   const membersPicked = [...document.querySelectorAll('#memberPick input:checked')].map(x => x.value);
   const r = await api('/api/project/new', { title: f.get('title'), brief: f.get('brief'), lead: f.get('lead'), members: membersPicked });
   if (r.error) return alert(r.error);
-  $('#newForm').reset(); selectProject(r.id); setTab('board');
+  $('#newForm').reset(); selectProject(r.id); setTab('live');
 });
 async function renameProject() { const p = cur(); const t = prompt('新的專案名稱', p.title); if (t && t.trim()) papi('/api/project/rename', { title: t.trim() }); }
 async function deleteProject() {
@@ -325,6 +397,7 @@ function setTab(t) {
   curTab = t;
   document.querySelectorAll('#centerTabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
   document.querySelectorAll('.tabbody').forEach(b => b.hidden = b.id !== 'tab-' + t);
+  $('#main').classList.toggle('liveview', t === 'live');
   if (t === 'preview') {
     const src = curPid ? `/game/${curPid}/index.html` : 'about:blank';
     $('#preview').src = src + (curPid ? '?' + Date.now() : ''); $('#pvOpen').href = src;
@@ -346,10 +419,12 @@ async function loadFiles() {
 // ---------- Mobile nav ----------
 function go(pane) {
   document.querySelectorAll('#mobnav button').forEach(b => b.classList.toggle('on', b.dataset.go === pane));
+  if (pane === 'live' || pane === 'board') { setTab(pane); pane = 'board'; }
   const narrow = innerWidth <= 760;
   document.querySelectorAll('.col').forEach(c => c.classList.toggle('show', narrow ? c.dataset.pane === pane : (c.dataset.pane === 'chat' && pane === 'chat' && !c.classList.contains('show'))));
 }
 document.querySelectorAll('#mobnav button').forEach(b => b.onclick = () => go(b.dataset.go));
-if (innerWidth <= 760) go('team');
+if (innerWidth <= 760) go('live');
 setInterval(() => { const p = cur(); if (p && Object.values(p.agents).some(a => a.status !== 'idle')) renderAgents(); }, 5000);
+$('#main').classList.add('liveview');
 connect();
