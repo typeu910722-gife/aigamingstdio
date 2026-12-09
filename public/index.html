@@ -1,0 +1,121 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#171a21">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<title>歪計劃 AI 工作室</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body>
+<header class="top">
+  <div class="brand"><span class="logo">YZ</span><div><b>AI 工作室</b><small id="projTitle">尚未開案</small></div></div>
+  <ol class="steps" id="steps"></ol>
+  <div class="overall"><div class="bar"><i id="overallBar"></i></div><span id="overallPct">0%</span></div>
+  <div class="actions">
+    <button id="btnPause" class="ghost" hidden>暫停</button>
+    <button id="btnStop" class="ghost danger" hidden>停止</button>
+    <button id="btnResume" class="ghost" hidden>繼續</button>
+    <button id="btnNew">＋ 新專案</button>
+    <button id="btnSettings" class="icon" title="設定">⚙</button>
+  </div>
+</header>
+
+<nav class="projbar" id="projbar"></nav>
+
+<main id="main">
+  <section class="col team" data-pane="team">
+    <h2><span>團隊</span><span class="mode" id="modeTag"></span></h2>
+    <div id="agents"></div>
+  </section>
+
+  <section class="col center" data-pane="board">
+    <nav class="tabs" id="centerTabs">
+      <button data-tab="board" class="on">看板</button>
+      <button data-tab="matrix">分工表</button>
+      <button data-tab="preview">遊戲預覽</button>
+      <button data-tab="files">檔案</button>
+    </nav>
+    <div class="tabbody" id="tab-board"><div class="kanban" id="kanban"></div></div>
+    <div class="tabbody" id="tab-matrix" hidden><div id="matrix"></div></div>
+    <div class="tabbody" id="tab-preview" hidden>
+      <div class="pvbar"><button id="pvReload" class="ghost">↻ 重新載入</button><a id="pvOpen" target="_blank" class="ghost btnlike">新分頁開啟 ↗</a></div>
+      <iframe id="preview" title="遊戲預覽"></iframe>
+    </div>
+    <div class="tabbody" id="tab-files" hidden><div class="files"><ul id="fileList"></ul><pre id="fileView">點左邊檔案查看內容</pre></div></div>
+  </section>
+
+  <section class="col chat" data-pane="chat">
+    <h2><span>討論紀錄</span></h2>
+    <div id="feed"></div>
+    <form id="bossForm"><input id="bossInput" placeholder="以老闆身份下指示（會帶進他們下一步的提示）" autocomplete="off"><button>送出</button></form>
+  </section>
+</main>
+
+<nav class="mobnav" id="mobnav">
+  <button data-go="team" class="on">團隊</button>
+  <button data-go="board">看板</button>
+  <button data-go="chat">討論</button>
+</nav>
+
+<!-- 新專案 -->
+<dialog id="dlgNew">
+  <form method="dialog" id="newForm">
+    <h3>交辦新遊戲</h3>
+    <label>遊戲名稱<input name="title" required placeholder="例：台南小吃大亂鬥"></label>
+    <label>需求說明<textarea name="brief" rows="7" required placeholder="玩法、操作、風格、目標平台（手機/電腦）、想要的功能…&#10;寫越清楚，他們分工越準確。"></textarea></label>
+    <div class="lbl">這個專案的成員（每個專案會有自己的一組）</div>
+    <div id="memberPick" class="memberpick"></div>
+    <label>主持人（負責整合提案、律定分工）<select name="lead" id="leadSel"></select></label>
+    <p class="hint" id="newHint"></p>
+    <div class="row"><button value="cancel" class="ghost" formnovalidate>取消</button><button value="ok">開始</button></div>
+  </form>
+</dialog>
+
+<!-- 設定 -->
+<dialog id="dlgSet">
+  <form method="dialog" id="setForm">
+    <h3>設定</h3>
+    <label>執行模式
+      <select name="mode"><option value="real">正式：呼叫真正的 AI</option><option value="sim">模擬：不耗額度，只看流程</option></select>
+    </label>
+    <div class="lbl">AI 成員</div>
+    <div id="setAgents"></div>
+    <button type="button" class="ghost" id="btnAddAgent">＋ 新增 AI（OpenAI 相容 API）</button>
+    <div class="row3">
+      <label>審查退回上限<input name="maxReviewRounds" type="number" min="0" max="5"></label>
+      <label>單步逾時（分鐘）<input name="timeoutMin" type="number" min="1"></label>
+      <label>API 最大輸出 token<input name="maxTokens" type="number" min="1024" step="1024"></label>
+    </div>
+    <div class="lbl">存取密碼</div>
+    <p class="note" id="pwState"></p>
+    <div id="pwBox" class="inline"><input type="password" id="pwCur" placeholder="目前密碼" autocomplete="current-password"><input type="password" id="pwNew" placeholder="新密碼（至少 8 字元）" autocomplete="new-password"><button type="button" class="ghost" id="btnSetPw">設定密碼</button></div>
+    <div class="row"><button type="button" class="ghost danger" id="btnLogout" hidden>登出</button><span style="flex:1"></span><button value="cancel" class="ghost" formnovalidate>取消</button><button value="ok">儲存</button></div>
+  </form>
+</dialog>
+
+<!-- API 型 AI 設定（NVIDIA 或其他 OpenAI 相容服務） -->
+<dialog id="dlgKey">
+  <form method="dialog" id="keyForm">
+    <h3 id="keyTitle">設定 AI</h3>
+    <p class="note" id="keyNote"></p>
+    <label>顯示名稱<input name="name" required placeholder="例：NVIDIA、Groq、本機 Ollama"></label>
+    <label>API 網址（Base URL）<input name="baseUrl" required placeholder="https://integrate.api.nvidia.com/v1"></label>
+    <label>API 金鑰<input name="apiKey" type="password" autocomplete="off" placeholder="nvapi-…"></label>
+    <label>模型
+      <div class="inline"><input name="model" list="modelList" required placeholder="例：meta/llama-3.3-70b-instruct"><button type="button" class="ghost" id="btnModels">載入清單</button></div>
+      <datalist id="modelList"></datalist>
+    </label>
+    <label id="descWrap">擅長什麼（給主持人分工參考）<input name="desc" placeholder="例：擅長美術風格與 CSS"></label>
+    <p class="hint" id="keyHint"></p>
+    <div class="row"><button type="button" class="ghost danger" id="btnRemoveAgent" hidden>移除</button><span style="flex:1"></span><button value="cancel" class="ghost" formnovalidate>取消</button><button value="ok">儲存</button></div>
+  </form>
+</dialog>
+
+<!-- 任務詳情 -->
+<dialog id="dlgTask"><div id="taskBody"></div></dialog>
+
+<script src="app.js"></script>
+</body>
+</html>

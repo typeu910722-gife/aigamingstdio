@@ -1,0 +1,31 @@
+<!doctype html>
+<html lang="zh-Hant">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="theme-color" content="#171a21">
+<title>登入｜歪計劃 AI 工作室</title>
+<link rel="stylesheet" href="style.css">
+</head>
+<body class="loginpage">
+<form class="loginbox" id="f">
+  <div class="brand"><span class="logo">YZ</span><div><b>AI 工作室</b><small>請輸入存取密碼</small></div></div>
+  <input type="password" id="pw" placeholder="密碼" autocomplete="current-password" autofocus required>
+  <button>登入</button>
+  <p class="hint" id="msg"></p>
+</form>
+<script>
+const msg = document.getElementById('msg');
+fetch('/api/auth').then(r => r.json()).then(a => {
+  if (a.authed) location.replace('/');
+  else if (!a.passwordSet) msg.textContent = '主機尚未設定密碼。請在主機上開 http://localhost:5180 → ⚙ 設定 → 存取密碼。';
+});
+document.getElementById('f').onsubmit = async e => {
+  e.preventDefault(); msg.textContent = '';
+  const r = await fetch('/api/login', { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ password: document.getElementById('pw').value }) });
+  const j = await r.json().catch(() => ({}));
+  if (j.ok) location.replace('/'); else { msg.textContent = j.error || '登入失敗'; document.getElementById('pw').select(); }
+};
+</script>
+</body>
+</html>

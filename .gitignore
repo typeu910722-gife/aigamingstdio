@@ -1,0 +1,9 @@
+# 本機資料：狀態、API 金鑰、登入工作階段、密碼
+data/
+.env
+# AI 產出的專案檔
+workspace/
+node_modules/
+*.log
+.DS_Store
+Thumbs.db
